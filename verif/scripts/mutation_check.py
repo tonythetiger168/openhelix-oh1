@@ -5,7 +5,7 @@ Each mutant is a one-line change applied to a temporary copy of rtl/. The
 sign-off regression (8 seeds, stopping at the first failing seed) must FAIL for every mutant. Results are
 written to verif/out/mutation.md.
 
-  python verif/scripts/mutation_check.py
+  python verif/scripts/mutation_check.py [OUT_DIR [ID ...]]   (IDs such as C1 B4: only those)
 """
 import shutil
 import subprocess
@@ -108,7 +108,10 @@ MUTANTS = [
 
 def main():
     rows = []
+    only = [a for a in sys.argv[2:]]              # optional: mutant ids (e.g. C1 B4) to run
     for name, f, old, new in MUTANTS:
+        if only and name.split()[0] not in only:
+            continue
         with tempfile.TemporaryDirectory() as td:
             rtl = Path(td) / "rtl"
             shutil.copytree(ROOT / "rtl", rtl)
