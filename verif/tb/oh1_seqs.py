@@ -530,6 +530,8 @@ class BltDirectedSeq(BaseSeq):
         ("memmove_row_desc", 1, 0, 1, 1640, 1645, 40, 1, 0, 0, "ok"),
         ("memmove_row_wrong", 1, 0, 0, 1700, 1705, 40, 1, 0, 0, "reject_alias"),
         ("touching_spans", 1, 0, 0, 1800, 1808, 8, 1, 8, 8, "ok"),
+        ("one_word_overlap_src_end", 1, 0, 0, 1800, 1807, 8, 1, 8, 8, "reject_alias"),
+        ("one_word_overlap_src_start", 1, 0, 1, 1900, 1893, 8, 1, 8, 8, "reject_alias"),
     ]
 
     async def run_case(self, c, reset_after=None):
