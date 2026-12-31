@@ -316,6 +316,25 @@ module tb_axi_integration #(parameter int SYNC_MEM = 0);
     do axi_read(32'h04, rd); while (rd[4]);
     for (int i = 0; i < 10; i++)
       if (dmem[771 + i] !== i) begin $display("[TB_AXI_INT] FAIL: memmove word %0d = %08x", i, dmem[771 + i]); errors++; end
+    axi_read(32'h04, rd);
+    if (rd[5] !== 1'b0) begin $display("[TB_AXI_INT] FAIL: blt_err after a legal job"); errors++; end
+    // the same overlap ascending: unsafe -> rejected, nothing written, STATUS.blt_err
+    axi_write(32'h24, 32'd768);
+    axi_write(32'h28, 32'd770);
+    axi_write(32'h20, 32'h3);
+    do axi_read(32'h04, rd); while (rd[4]);
+    if (rd[5] !== 1'b1) begin $display("[TB_AXI_INT] FAIL: unsafe overlap not rejected"); errors++; end
+    for (int i = 0; i < 10; i++)
+      if (dmem[771 + i] !== i) begin $display("[TB_AXI_INT] FAIL: rejected job wrote word %0d", i); errors++; end
+    // a fill that would wrap past the end of dmem: rejected, word 0 untouched
+    dmem[0] = 32'h1234_5678;
+    dmem[4094] = 32'hAAAA_5555;
+    axi_write(32'h28, 32'd4094);
+    axi_write(32'h2C, (32'd1 << 16) | 32'd4);
+    axi_write(32'h20, 32'h1);
+    do axi_read(32'h04, rd); while (rd[4]);
+    if (rd[5] !== 1'b1 || dmem[0] !== 32'h1234_5678 || dmem[4094] !== 32'hAAAA_5555)
+      begin $display("[TB_AXI_INT] FAIL: wrapping fill not rejected"); errors++; end
     if (errors == 0) $display("[TB_AXI_INT] BitBLT fill / keyed copy / overlapping copy verified");
 
     if (errors == 0) $display("[TB_AXI_INT] PASS: AXI + core integration verified");

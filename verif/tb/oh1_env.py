@@ -406,7 +406,9 @@ class CycleScoreboard(uvm_component):
         if b.ev in ("start", "empty"):
             self.ev_ap.write(Event("blt_start", cfg=blt_cfg, kernel=c.active and not c.done,
                                    gnt_p=self.gnt_p()))
-            self.blt_job = dict(cfg=blt_cfg, stalls=0, skips=0, writes=0, cyc=0, conc=0)
+            self.blt_last_cfg = blt_cfg
+            self.blt_job = dict(cfg=blt_cfg, stalls=0, skips=0, writes=0, cyc=0, conc=0,
+                                outcome="empty" if b.ev == "empty" else None)
         job = getattr(self, "blt_job", None)
         if job is not None and blt_busy_before:
             job["cyc"] += 1
@@ -414,12 +416,15 @@ class CycleScoreboard(uvm_component):
                 job["stalls"] += 1
             if b.ev == "skip":
                 job["skips"] += 1
+            if isinstance(b.ev, tuple):
+                job["outcome"] = "_".join(b.ev)
+                self.ev_ap.write(Event("blt_check", cfg=job["cfg"], outcome=job["outcome"]))
             if blt_wr:
                 job["writes"] += 1
             if po["mem_we"] or c.active and not c.done:
                 job["conc"] += 1
         if b.done and job is not None:
-            self.ev_ap.write(Event("blt_done", **job))
+            self.ev_ap.write(Event("blt_done", err=b.err, **job))
             self.blt_job = None
         if a.last_write:
             t, addr, resp, strb, data = a.last_write

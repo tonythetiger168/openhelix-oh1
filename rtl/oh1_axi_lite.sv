@@ -4,11 +4,12 @@
 // Register page (addr[31:28] == 4'h0, addr[27:8] == 0):
 //   0x00 CTRL      [0]=start (W1, self-clearing, ignored while busy), [1]=irq_en
 //   0x04 STATUS    RO  [0]=done [1]=illegal [2]=busy [3]=stk_ovf [4]=blt_busy
+//                  [5]=blt_err (last BitBLT job rejected; cleared by the next start)
 //   0x08 PROG_BASE RW  start PC (byte address) used on the next start
 //   0x0C DATA_BASE RW  reserved for DMA (scratch today)
 //   0x10 PROG_LEN  RW  reserved for DMA (scratch today)
 //   0x14 IRQ_STAT  R: [0]=done event [1]=fault event (illegal or stk_ovf)
-//                  [2]=BitBLT done event; W1C
+//                  [2]=BitBLT done event (also for a rejected job); W1C
 //   0x18 VERSION   RO  OH1_VERSION
 //   0x1C CAP       RO  {MEM_WORDS[15:0], STK_P[7:0], LANES_P[7:0]}
 //   0x20 BLT_CTRL  RW  [0]=start (W1, self-clearing), [1]=copy (0 = fill), [2]=key, [3]=dir
@@ -110,6 +111,13 @@ module oh1_axi_lite #(
 
   localparam logic [31:0] CAP_VALUE = {16'(MEM_WORDS), 8'(STK_P), 8'(LANES_P)};
 
+  // The BitBLT (and the 16-bit CAP field) need a power-of-two memory of at most 2^16 words:
+  // its word indices are IW = log2(MEM_WORDS) bits and its fields are at bits [IW-1:0] and
+  // [16+IW-1:16] of BLT_SIZE / BLT_PITCH.
+  if (MEM_WORDS < 2 || MEM_WORDS > 65536 || MEM_WORDS != (1 << IW)) begin : g_bad_mem_words
+    $fatal(1, "oh1_axi_lite: MEM_WORDS must be a power of two in [2, 65536]");
+  end
+
   // ---------------------------------------------------------------------------
   // Address decode helpers
   // ---------------------------------------------------------------------------
@@ -150,7 +158,7 @@ module oh1_axi_lite #(
   logic          blt_start_q, blt_copy_q, blt_key_q, blt_dir_q;
   logic [IW-1:0] blt_src_q, blt_dst_q, blt_w_q, blt_h_q, blt_sp_q, blt_dp_q;
   logic [31:0]   blt_color_q;
-  logic          blt_busy, blt_done, blt_lock;
+  logic          blt_busy, blt_done, blt_err, blt_lock, blt_err_q;
   assign blt_lock = blt_busy;
   // a register field pair {hi[IW-1:0] at bit 16, lo[IW-1:0] at bit 0} as a 32-bit word
   function automatic logic [31:0] pair_word(input logic [IW-1:0] hi, input logic [IW-1:0] lo);
@@ -220,6 +228,7 @@ module oh1_axi_lite #(
       blt_sp_q      <= '0;
       blt_dp_q      <= '0;
       blt_color_q   <= '0;
+      blt_err_q     <= 1'b0;
       ctrl_irq_en   <= 1'b0;
       prog_base     <= '0;
       data_base     <= '0;
@@ -294,6 +303,7 @@ module oh1_axi_lite #(
                   unique case (aw_addr_q[7:0])
                     REG_BLT_CTRL: if (w_strb_q[0]) begin
                       blt_start_q <= w_data_q[0];
+                      if (w_data_q[0]) blt_err_q <= 1'b0;
                       blt_copy_q  <= w_data_q[1];
                       blt_key_q   <= w_data_q[2];
                       blt_dir_q   <= w_data_q[3];
@@ -345,7 +355,7 @@ module oh1_axi_lite #(
                 rvalid_o <= 1'b1;
                 unique case (ar_addr_q[7:0])
                   REG_CTRL:      rdata_o <= {30'b0, ctrl_irq_en, 1'b0};
-                  REG_STATUS:    rdata_o <= {27'b0, blt_busy, core_stk_ovf_i, busy_q,
+                  REG_STATUS:    rdata_o <= {26'b0, blt_err_q || blt_err, blt_busy, core_stk_ovf_i, busy_q,
                                              core_illegal_i, core_done_i && !busy_q};
                   REG_PROG_BASE: rdata_o <= prog_base;
                   REG_DATA_BASE: rdata_o <= data_base;
@@ -391,6 +401,7 @@ module oh1_axi_lite #(
       if (core_done_i && !done_d1) irq_stat_q[0] <= 1'b1;
       if (fault_c && !fault_d1)    irq_stat_q[1] <= 1'b1;
       if (blt_done)                irq_stat_q[2] <= 1'b1;
+      if (blt_err)                 blt_err_q     <= 1'b1;
     end
   end
 
@@ -402,7 +413,7 @@ module oh1_axi_lite #(
     .start_i(blt_start_q), .copy_i(blt_copy_q), .key_i(blt_key_q), .dir_i(blt_dir_q),
     .src_i(blt_src_q), .dst_i(blt_dst_q), .w_i(blt_w_q), .h_i(blt_h_q),
     .spitch_i(blt_sp_q), .dpitch_i(blt_dp_q), .color_i(blt_color_q),
-    .busy_o(blt_busy), .done_o(blt_done),
+    .busy_o(blt_busy), .done_o(blt_done), .err_o(blt_err),
     .mem_req_o(blt_mem_req_o), .mem_we_o(blt_mem_we_o), .mem_addr_o(blt_mem_addr_o),
     .mem_wdata_o(blt_mem_wdata_o), .mem_gnt_i(blt_mem_gnt_i), .mem_rdata_i(blt_mem_rdata_i));
 

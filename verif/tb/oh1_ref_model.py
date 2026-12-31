@@ -270,7 +270,7 @@ def apply_strb(old, new, strb):
 
 
 # ---------------------------------------------------------------- BitBLT (rtl/oh1_blt.sv)
-B_IDLE, B_RD, B_RW1, B_RW2, B_WR = range(5)
+B_IDLE, B_CHK, B_EVAL, B_RD, B_RW1, B_RW2, B_WR = range(7)
 
 
 class BltModel:
@@ -285,8 +285,9 @@ class BltModel:
     def reset(self):
         self.st = B_IDLE
         self.sp = self.dp = self.xc = self.yc = self.data = 0
-        self.done = False
-        self.ev = None              # event of this step: start / done / skip / write info
+        self.swrap = self.dwrap = False
+        self.done = self.err = False
+        self.ev = None              # event of this step: start / empty / skip / reject / accept
 
     @property
     def busy(self):
@@ -298,6 +299,12 @@ class BltModel:
                     blt_mem_addr=self.dp if st == B_WR else self.sp,
                     blt_mem_wdata=self.data if cfg["copy"] else cfg["color"])
 
+    @staticmethod
+    def _walk(a, inc, d):
+        """a +- inc in IW bits; returns (value, carry/borrow out)."""
+        v = a - inc if d else a + inc
+        return v & BIDX, v < 0 or v > BIDX
+
     def step(self, cfg, start, gnt, rdata):
         """Advance one clock; returns the write committed this cycle (index, data) or None."""
         o = self.outputs(cfg)
@@ -308,7 +315,7 @@ class BltModel:
         skip = cfg["key"] and rdata == cfg["color"]
         adv = (self.st == B_WR and gnt) or (self.st == B_RW2 and skip)
         n = dict(st=self.st, sp=self.sp, dp=self.dp, xc=self.xc, yc=self.yc, data=self.data,
-                 done=False)
+                 swrap=self.swrap, dwrap=self.dwrap, done=False, err=False)
         self.ev = None
         if self.st == B_IDLE:
             if start:
@@ -316,9 +323,37 @@ class BltModel:
                     n["done"] = True
                     self.ev = "empty"
                 else:
+                    n.update(sp=cfg["src"], dp=cfg["dst"], yc=(cfg["h"] - 1) & M, swrap=False,
+                             dwrap=False, st=B_CHK)
+                    self.ev = "start"
+        elif self.st == B_CHK:
+            d = cfg["dir"]
+            si = ((cfg["w"] - 1) & M) if last_y else cfg["sp"]
+            di = ((cfg["w"] - 1) & M) if last_y else cfg["dp"]
+            cs, cs_c = self._walk(self.sp, si, d)
+            cd, cd_c = self._walk(self.dp, di, d)
+            n.update(sp=cs, dp=cd, swrap=self.swrap or cs_c, dwrap=self.dwrap or cd_c)
+            if not last_y:
+                n["yc"] = self.yc - 1
+            else:
+                n["st"] = B_EVAL
+        elif self.st == B_EVAL:
+            d = cfg["dir"]
+            if True:
+                cs, cd = self.sp, self.dp
+                s_lo, s_hi = (cs, cfg["src"]) if d else (cfg["src"], cs)
+                d_lo, d_hi = (cd, cfg["dst"]) if d else (cfg["dst"], cd)
+                wrap = (cfg["copy"] and self.swrap) or self.dwrap
+                overlap = cfg["copy"] and not (s_hi < d_lo or d_hi < s_lo)
+                alias_ok = ((cfg["h"] == 1 or (cfg["sp"] == cfg["dp"] and cfg["sp"] >= cfg["w"]))
+                            and (cfg["dst"] >= cfg["src"] if d else cfg["dst"] <= cfg["src"]))
+                if wrap or (overlap and not alias_ok):
+                    n.update(done=True, err=True, st=B_IDLE)
+                    self.ev = ("reject", "wrap" if wrap else "alias")
+                else:
                     n.update(sp=cfg["src"], dp=cfg["dst"], xc=(cfg["w"] - 1) & M,
                              yc=(cfg["h"] - 1) & M, st=B_RD if cfg["copy"] else B_WR)
-                    self.ev = "start"
+                    self.ev = ("accept", "alias" if overlap else "disjoint")
         elif self.st == B_RD:
             if gnt:
                 n["st"] = B_RW1
@@ -376,6 +411,7 @@ class AxiModel:
         self.blt_start = self.blt_copy = self.blt_key = self.blt_dir = False
         self.blt_src = self.blt_dst = self.blt_w = self.blt_h = self.blt_sp = self.blt_dp = 0
         self.blt_color = 0
+        self.blt_err = False
         self.blt.reset()
 
     # outputs of the current cycle (functions of state only)
@@ -395,7 +431,7 @@ class AxiModel:
         Returns the BitBLT write committed this cycle (index, data) or None."""
         o = self.outputs()
         blt = self.blt
-        blt_busy, blt_done = blt.busy, blt.done
+        blt_busy, blt_done, blt_err = blt.busy, blt.done, blt.err
         blt_lock = blt_busy
         do_write = self.aw_full and self.w_full and not self.bvalid and self.rd_state == RD_IDLE
         do_read = (self.ar_full and not self.rvalid and self.rd_state == RD_IDLE and not do_write)
@@ -450,6 +486,8 @@ class AxiModel:
                         if s & 1:
                             n.update(blt_start=bool(d & 1), blt_copy=bool(d & 2),
                                      blt_key=bool(d & 4), blt_dir=bool(d & 8))
+                            if d & 1:
+                                n["blt_err"] = False
                     elif off == REG_BLT_SRC:
                         n["blt_src"] = apply_strb(self.blt_src, d, s) & BIDX
                     elif off == REG_BLT_DST:
@@ -486,7 +524,7 @@ class AxiModel:
                     n["rvalid"] = True
                     off = a & 0xFF
                     val = {REG_CTRL: int(self.irq_en) << 1,
-                           REG_STATUS: (int(blt_busy) << 4) | (int(ovf) << 3) | (int(self.busy) << 2)
+                           REG_STATUS: (int(self.blt_err or blt_err) << 5) | (int(blt_busy) << 4) | (int(ovf) << 3) | (int(self.busy) << 2)
                                        | (int(ill) << 1) | int(done and not self.busy),
                            REG_PROG_BASE: self.prog_base, REG_DATA_BASE: self.data_base,
                            REG_PROG_LEN: self.prog_len, REG_IRQ_STAT: self.irq_stat,
@@ -518,6 +556,8 @@ class AxiModel:
             irq_stat |= 2
         if blt_done:
             irq_stat |= 4
+        if blt_err:
+            n["blt_err"] = True
         n["irq_stat"] = irq_stat
         # the engine sees this cycle's register values (start pulse, stable config)
         wr = blt.step(self.blt_cfg(), self.blt_start, blt_gnt, blt_rdata)

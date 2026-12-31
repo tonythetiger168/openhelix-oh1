@@ -16,7 +16,8 @@ from pyuvm import uvm_test, ConfigDB
 from oh1_env import Oh1Env
 from oh1_progen import Knobs, Program
 from oh1_seqs import (KernelSeq, RegAccessSeq, MidRunResetSeq, DmemSweepSeq, BaseSeq, REG,
-                      IMEM, DMEM, RegStrobeSweepSeq, IdleResetSeq, BltSeq, DmemFillSeq)
+                      IMEM, DMEM, RegStrobeSweepSeq, IdleResetSeq, BltSeq, DmemFillSeq,
+                      BltDirectedSeq)
 from oh1_isa import enc_i, enc_c3, enc_csrr, enc_sw, enc_lw, enc_r, K, F3_TEXIT, CSR_TID
 
 N = int(os.environ.get("OH1_N", "40"))
@@ -184,13 +185,15 @@ class Oh1BltTest(Oh1BaseTest):
         # seed dmem with distinct values so copies are visible
         ConfigDB().set(None, "*", "BLT_GNT_P", 1.0)
         await DmemFillSeq("init", n=96, rng=r).start(self.seqr)
+        ConfigDB().set(None, "*", "BLT_GNT_P", 0.6)
+        await BltDirectedSeq("blt_dir", rng=r).start(self.seqr)
         for p in (1.0, 0.7, 0.4):
             ConfigDB().set(None, "*", "BLT_GNT_P", p)
             await BltSeq("blt", n=max(N // 4, 4), rng=r, side=0.5).start(self.seqr)
             await BltSeq("blt_rst", n=2, rng=r, reset_p=0.7).start(self.seqr)
             await BltSeq("blt_k", n=2, rng=r, with_kernel=True).start(self.seqr)
         ConfigDB().set(None, "*", "BLT_GNT_P", 0.9)
-        await BltSeq("blt_big", n=3, big=True, rng=r, side=0.05).start(self.seqr)
+        await BltSeq("blt_big", n=6, big=True, rng=r, side=0.05).start(self.seqr)
         ConfigDB().set(None, "*", "BLT_GNT_P", 1.0)
         await RegStrobeSweepSeq("sweep_regs", rng=r).start(self.seqr)
         await DmemSweepSeq("sweep", lo=0, hi=64, rng=r).start(self.seqr)

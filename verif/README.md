@@ -90,8 +90,12 @@ BitBLT (rev 3): `BltModel` in `tb/oh1_ref_model.py` is a cycle-accurate model of
 stepped inside `AxiModel`; the scoreboard compares the `blt_mem_*` port every clock and mirrors its
 writes into dmem (harness order: core stores, AXI, BitBLT). `tb_blt_gnt_i` is the engine's port
 grant, driven randomly (ConfigDB `BLT_GNT_P`). `BltSeq` jobs that run without side traffic are
-also checked against `blt_reference()`, a plain nested-loop model of the operation, over all of
-dmem. `Oh1BltTest` covers fill / copy / keyed copy x both directions, overlapping and wrapping
+also checked against `blt_reference()`, an original-snapshot oracle (memmove semantics) over all
+of dmem, and every job's STATUS.blt_err is checked against `blt_contract()`, which classifies the
+job (ok / reject_wrap / reject_alias) by enumerating every word it touches. `BltDirectedSeq` runs
+fixed contract cases (whole-ring 64x64 shifts, exact-fit and one-past-the-end rectangles,
+different-pitch / pitch < width / wrong-direction aliases, keyed aliases, single-row memmoves,
+reset during a job) under random grant on distinct dmem contents. `Oh1BltTest` covers fill / copy / keyed copy x both directions, overlapping and wrapping
 rectangles, zero sizes, full-width and full-height (4095) jobs, grant stalls, locked register
 writes, jobs alongside kernels and reset mid-job; `Oh1CdvTest` runs BitBLT batches when
 `oh1.blt.*` bins are open.

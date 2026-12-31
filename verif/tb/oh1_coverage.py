@@ -524,6 +524,24 @@ def cov_blt_start(e):
     pass
 
 
+OUTCOMES = ["accept_disjoint", "accept_alias", "reject_wrap", "reject_alias"]
+
+
+@CoverPoint(B + "check.outcome", xf=lambda e: e.outcome, bins=OUTCOMES)
+@CoverPoint(B + "check.mode", xf=lambda e: blt_mode(e.cfg), bins=["fill", "copy", "key", "fill_key"])
+@CoverPoint(B + "check.dir", xf=lambda e: "desc" if e.cfg["dir"] else "asc", bins=["asc", "desc"])
+@CoverCross(B + "check.outcome_x_mode_x_dir", items=[B + "check.outcome", B + "check.mode", B + "check.dir"],
+            ign_bins=[(o, m, d) for o in ("accept_alias", "reject_alias") for m in ("fill", "fill_key")
+                      for d in ("asc", "desc")])
+@CoverPoint(B + "check.alias_rows", xf=lambda e: (e.outcome, "one_row" if e.cfg["h"] == 1 else
+                                                    "same_pitch" if e.cfg["sp"] == e.cfg["dp"] else "diff_pitch")
+            if e.outcome.endswith("alias") else None,
+            bins=[("accept_alias", "one_row"), ("accept_alias", "same_pitch"), ("reject_alias", "one_row"),
+                  ("reject_alias", "same_pitch"), ("reject_alias", "diff_pitch")])
+def cov_blt_check(e):
+    pass
+
+
 def skip_class(e):
     if not e.cfg["key"] or not e.cfg["copy"]:
         return None
@@ -536,6 +554,7 @@ def skip_class(e):
 @CoverPoint(B + "done.keyed", xf=skip_class, bins=["none", "some", "all"])
 @CoverPoint(B + "done.concurrent", xf=lambda e: e.conc > 0 if e.cyc else None, bins=[True, False])
 @CoverPoint(B + "done.empty", xf=lambda e: e.cyc == 0, bins=[True, False])
+@CoverPoint(B + "done.err", xf=lambda e: bool(e.err), bins=[True, False])
 def cov_blt_done(e):
     pass
 
@@ -611,5 +630,7 @@ class Oh1Coverage(uvm_component):
             cov_blt_start(e)
         elif k == "blt_done":
             cov_blt_done(e)
+        elif k == "blt_check":
+            cov_blt_check(e)
         elif k == "exit":
             cov_exit(e)
