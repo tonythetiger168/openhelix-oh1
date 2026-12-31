@@ -18,6 +18,8 @@ module oh1_axi_sva #(
   input logic [31:0] rdata_o,
   input logic        aw_full, w_full, ar_full,
   input logic        do_write, do_read,
+  input logic [31:0] aw_addr_q, w_data_q,
+  input logic [3:0]  w_strb_q,
   input logic [1:0]  rd_state,
   input logic        busy_q,
   input logic        core_start_o,
@@ -25,7 +27,7 @@ module oh1_axi_sva #(
   input logic        done_d1,
   input logic        ctrl_irq_en,
   input logic [2:0]  irq_stat_q,
-  input logic        blt_busy, blt_done, blt_lock, blt_start_q,
+  input logic        blt_busy, blt_done, blt_lock, blt_start_q, blt_err, blt_err_q,
   input logic        blt_mem_req_o, blt_mem_gnt_i,
   input logic        irq_o,
   input logic        mem_we_o,
@@ -128,6 +130,11 @@ module oh1_axi_sva #(
   a_blt_done_event:  assert property (blt_done |=> irq_stat_q[2]);
   c_blt_done_event:  cover property (blt_done);
   s_blt_with_kernel: cover property (blt_busy && busy_q);
+  // a new job never inherits the previous job's error, even when its start is written in the
+  // cycle the previous job's err pulse is out
+  a_blt_start_clean: assert property (blt_start_q |-> !blt_err_q);
+  a_blt_err_sticky:  assert property (blt_err |=> blt_err_q || blt_start_q);
+  s_blt_err_restart: cover property (blt_err && do_write && aw_addr_q[7:0] == 8'h20 && w_strb_q[0] && w_data_q[0]);
   s_blt_locked_wr:   cover property (do_write && blt_lock);
   s_blt_stall:       cover property (blt_mem_req_o && !blt_mem_gnt_i);
   s_blt_mem_and_axi: cover property (blt_mem_req_o && blt_mem_gnt_i && mem_we_o);

@@ -16,7 +16,7 @@
 - id: AXI-1
   type: line
   file: rtl/oh1_axi_lite.sv
-  line: 394
+  line: 397
   reason: "`default` of the rd_state case. rd_state_e has 3 values in 2 bits; the 4th encoding never occurs (assertion a_rd_legal)."
 
 - id: AXI-2

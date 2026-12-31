@@ -411,7 +411,8 @@ class BltSeq(BaseSeq):
     def check_status(sb, cfg, status):
         exp = blt_contract(cfg)
         if bool((status >> 5) & 1) != exp.startswith("reject"):
-            sb.err(f"STATUS.blt_err={(status >> 5) & 1} but the contract says {exp}: cfg={cfg}")
+            sb.err(f"STATUS.blt_err={(status >> 5) & 1} but the contract says {exp}: cfg={cfg} "
+                   f"(cyc {sb.cycles}, last BitBLT events {getattr(sb, 'blt_hist', [])})")
         sb.n_blt_contract = getattr(sb, "n_blt_contract", 0) + 1
 
     async def side_traffic(self):

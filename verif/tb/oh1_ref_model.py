@@ -441,6 +441,8 @@ class AxiModel:
         n["mem_we"] = False
         n["last_write"] = None
         n["last_read"] = None
+        if blt_err:                        # a start written in the same cycle clears it again
+            n["blt_err"] = True
         if i["awvalid"] and o["awready"]:
             n["aw_full"], n["aw_addr"] = True, i["awaddr"]
         if i["wvalid"] and o["wready"]:
@@ -556,8 +558,6 @@ class AxiModel:
             irq_stat |= 2
         if blt_done:
             irq_stat |= 4
-        if blt_err:
-            n["blt_err"] = True
         n["irq_stat"] = irq_stat
         # the engine sees this cycle's register values (start pulse, stable config)
         wr = blt.step(self.blt_cfg(), self.blt_start, blt_gnt, blt_rdata)

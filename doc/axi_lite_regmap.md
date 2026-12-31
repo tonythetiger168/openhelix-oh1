@@ -16,7 +16,7 @@ Applies to `rtl/oh1_axi_lite.sv` (VERSION `0x0002_0003`). All registers are 32-b
 | Offset | Name | Access | Bits |
 | --- | --- | --- | --- |
 | `0x00` | CTRL | RW | `[0]` start (write 1; ignored while busy), `[1]` irq_en |
-| `0x04` | STATUS | RO | `[0]` done, `[1]` illegal, `[2]` busy, `[3]` stk_ovf, `[4]` blt_busy, `[5]` blt_err (last BitBLT job rejected, cleared by the next start) |
+| `0x04` | STATUS | RO | `[0]` done, `[1]` illegal, `[2]` busy, `[3]` stk_ovf, `[4]` blt_busy, `[5]` blt_err (last BitBLT job rejected, cleared by the next start, including a start written in the cycle the rejection lands) |
 | `0x08` | PROG_BASE | RW | Start PC (byte address) used by the next start |
 | `0x0C` | DATA_BASE | RW | Reserved for DMA (scratch) |
 | `0x10` | PROG_LEN | RW | Reserved for DMA (scratch) |

@@ -241,6 +241,9 @@ module oh1_axi_lite #(
       core_start_o <= 1'b0;
       blt_start_q  <= 1'b0;
       mem_we_o     <= 1'b0;
+      // sticky BitBLT error; a start written in this same cycle (below) clears it, so a new
+      // job accepted while the previous one's err pulse is out does not inherit its error
+      if (blt_err) blt_err_q <= 1'b1;
 
       // ---- capture AW / W independently ----
       if (awvalid_i && awready_o) begin
@@ -401,7 +404,6 @@ module oh1_axi_lite #(
       if (core_done_i && !done_d1) irq_stat_q[0] <= 1'b1;
       if (fault_c && !fault_d1)    irq_stat_q[1] <= 1'b1;
       if (blt_done)                irq_stat_q[2] <= 1'b1;
-      if (blt_err)                 blt_err_q     <= 1'b1;
     end
   end
 

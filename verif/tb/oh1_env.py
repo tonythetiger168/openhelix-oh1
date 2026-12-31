@@ -407,6 +407,7 @@ class CycleScoreboard(uvm_component):
             self.ev_ap.write(Event("blt_start", cfg=blt_cfg, kernel=c.active and not c.done,
                                    gnt_p=self.gnt_p()))
             self.blt_last_cfg = blt_cfg
+            self.blt_hist = (getattr(self, "blt_hist", []) + [(self.cycles, b.ev, blt_cfg)])[-4:]
             self.blt_job = dict(cfg=blt_cfg, stalls=0, skips=0, writes=0, cyc=0, conc=0,
                                 outcome="empty" if b.ev == "empty" else None)
         job = getattr(self, "blt_job", None)
@@ -418,6 +419,7 @@ class CycleScoreboard(uvm_component):
                 job["skips"] += 1
             if isinstance(b.ev, tuple):
                 job["outcome"] = "_".join(b.ev)
+                self.blt_hist = (getattr(self, "blt_hist", []) + [(self.cycles, job["outcome"], job["cfg"])])[-4:]
                 self.ev_ap.write(Event("blt_check", cfg=job["cfg"], outcome=job["outcome"]))
             if blt_wr:
                 job["writes"] += 1

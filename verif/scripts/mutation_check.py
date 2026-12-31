@@ -130,6 +130,9 @@ MUTANTS = [
      "{26'b0, blt_err_q || blt_err,", "{26'b0, blt_err_q,"),
     ("C9 single-row overlap exemption removed", "oh1_blt.sv",
      "(h_i == IW'(1) ||", "(1'b0 ||"),
+    ("C11 previous job's error wins over a same-cycle start", "oh1_axi_lite.sv",
+     "if (blt_done)                irq_stat_q[2] <= 1'b1;",
+     "if (blt_done)                irq_stat_q[2] <= 1'b1;\n      if (blt_err) blt_err_q <= 1'b1;"),
 ]
 
 
