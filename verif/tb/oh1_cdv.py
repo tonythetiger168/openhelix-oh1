@@ -48,7 +48,8 @@ BOOST = [
 # soc group prefix -> bus-level action
 ACTIONS = [(E + "wr", "regs"), (E + "rd", "regs"), (E + "ctrl", "side"),
            (E + "reset", "reset"), (E + "start_ignored", "side"), (E + "irq", "side"),
-           (E + "launch", "fault"), (E + "exit", "fault")]
+           (E + "launch", "fault"), (E + "exit", "fault"),
+           (E + "reset_blt", "blt"), ("oh1.blt.", "blt")]
 
 
 DEPTH_OF = {"0": 0, "1-3": 2, "4-6": 5, "7": 7, "8": 8}

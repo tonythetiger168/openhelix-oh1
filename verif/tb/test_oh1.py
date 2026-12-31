@@ -16,7 +16,7 @@ from pyuvm import uvm_test, ConfigDB
 from oh1_env import Oh1Env
 from oh1_progen import Knobs, Program
 from oh1_seqs import (KernelSeq, RegAccessSeq, MidRunResetSeq, DmemSweepSeq, BaseSeq, REG,
-                      IMEM, DMEM, RegStrobeSweepSeq, IdleResetSeq)
+                      IMEM, DMEM, RegStrobeSweepSeq, IdleResetSeq, BltSeq, DmemFillSeq)
 from oh1_isa import enc_i, enc_c3, enc_csrr, enc_sw, enc_lw, enc_r, K, F3_TEXIT, CSR_TID
 
 N = int(os.environ.get("OH1_N", "40"))
@@ -33,6 +33,7 @@ class Oh1BaseTest(uvm_test):
         self.raise_objection()
         dut = cocotb.top
         cocotb.start_soon(Clock(dut.clk, 10, unit="ns").start())
+        ConfigDB().set(None, "*", "BLT_GNT_P", 1.0)
         dut.rst_n.value = 0
         seqr = ConfigDB().get(None, "", "SEQR")
         self.seqr = seqr
@@ -152,6 +153,11 @@ class Oh1CdvTest(Oh1BaseTest):
             if "reset" in actions:
                 await MidRunResetSeq("mrr", rng=self.rng).start(self.seqr)
                 await IdleResetSeq("idle_rst", rng=self.rng).start(self.seqr)
+            if "blt" in actions:
+                ConfigDB().set(None, "*", "BLT_GNT_P", self.rng.choice([1.0, 0.6]))
+                await BltSeq("blt", n=3, rng=self.rng, reset_p=0.1).start(self.seqr)
+                await BltSeq("bltk", n=1, rng=self.rng, with_kernel=True).start(self.seqr)
+                ConfigDB().set(None, "*", "BLT_GNT_P", 1.0)
             side = 0.7 if "side" in actions else 0.4
             for _ in range(min(loop.batch, budget - done)):
                 await KernelSeq("k", knobs=knobs, side=side, watchdog=1500,
@@ -165,6 +171,29 @@ class Oh1CdvTest(Oh1BaseTest):
                 break
         loop.dump(os.environ.get("OH1_CURVE", "cdv_curve.json"),
                   extra=dict(test=type(self).__name__, seed=cocotb.RANDOM_SEED, budget=budget))
+
+
+@pyuvm.test()
+class Oh1BltTest(Oh1BaseTest):
+    """BitBLT: random fill / copy / keyed copy jobs in both directions, overlapping and
+    wrapping rectangles, grant stalls, side traffic and locked register writes, jobs that
+    run alongside a kernel, reset during a job, and a few full-width / full-height jobs."""
+
+    async def body(self):
+        r = self.rng
+        # seed dmem with distinct values so copies are visible
+        ConfigDB().set(None, "*", "BLT_GNT_P", 1.0)
+        await DmemFillSeq("init", n=96, rng=r).start(self.seqr)
+        for p in (1.0, 0.7, 0.4):
+            ConfigDB().set(None, "*", "BLT_GNT_P", p)
+            await BltSeq("blt", n=max(N // 4, 4), rng=r, side=0.5).start(self.seqr)
+            await BltSeq("blt_rst", n=2, rng=r, reset_p=0.7).start(self.seqr)
+            await BltSeq("blt_k", n=2, rng=r, with_kernel=True).start(self.seqr)
+        ConfigDB().set(None, "*", "BLT_GNT_P", 0.9)
+        await BltSeq("blt_big", n=3, big=True, rng=r, side=0.05).start(self.seqr)
+        ConfigDB().set(None, "*", "BLT_GNT_P", 1.0)
+        await RegStrobeSweepSeq("sweep_regs", rng=r).start(self.seqr)
+        await DmemSweepSeq("sweep", lo=0, hi=64, rng=r).start(self.seqr)
 
 
 @pyuvm.test()

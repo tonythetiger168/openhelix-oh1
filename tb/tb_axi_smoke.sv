@@ -40,7 +40,9 @@ module tb_axi_smoke;
     .core_done_i(core_done), .core_illegal_i(core_illegal), .core_stk_ovf_i(core_stk_ovf),
     .irq_o(irq),
     .mem_we_o(mem_we), .mem_wstrb_o(mem_wstrb), .mem_is_imem_o(mem_is_imem),
-    .mem_addr_o(mem_addr), .mem_wdata_o(mem_wdata), .mem_rdata_i(mem_rdata));
+    .mem_addr_o(mem_addr), .mem_wdata_o(mem_wdata), .mem_rdata_i(mem_rdata),
+    .blt_mem_req_o(), .blt_mem_we_o(), .blt_mem_addr_o(), .blt_mem_wdata_o(),
+    .blt_mem_gnt_i(1'b1), .blt_mem_rdata_i(32'h0));
 
   // ---- synchronous-read memory model ----
   logic [31:0] imem [4096];
@@ -182,7 +184,7 @@ module tb_axi_smoke;
     $display("[TB_AXI] SLVERR / DECERR OK");
 
     // ---- 5. identification ----
-    rd_expect(32'h18, 32'h0002_0002);
+    rd_expect(32'h18, 32'h0002_0003);
     rd_expect(32'h1C, {16'd4096, 8'd8, 8'd4});
 
     // ---- 6. start / busy / IRQ ----

@@ -28,6 +28,8 @@ module tb_axi_integration #(parameter int SYNC_MEM = 0);
   logic        mem_we; logic mem_is_imem; logic [31:0] mem_addr, mem_wdata, mem_rdata;
   logic [3:0]  mem_wstrb;
   logic        core_stk_ovf;
+  // BitBLT word port (granted every cycle here)
+  logic        blt_req, blt_we; logic [11:0] blt_addr; logic [31:0] blt_wdata, blt_rdata;
 
   // Core native memory interface
   logic [31:0] imem_addr, imem_rdata;
@@ -68,6 +70,8 @@ module tb_axi_integration #(parameter int SYNC_MEM = 0);
     end
   end
   assign mem_rdata = mem_is_imem ? pmem[mem_addr & 32'hFFF] : dmem[mem_addr & 32'hFFF];
+  assign blt_rdata = dmem[blt_addr];
+  always_ff @(posedge clk) if (blt_req && blt_we) dmem[blt_addr] <= blt_wdata;
 
   // DUTs
   oh1_axi_lite #(.LANES_P(LANES)) axi (
@@ -81,7 +85,9 @@ module tb_axi_integration #(parameter int SYNC_MEM = 0);
     .core_done_i(core_done), .core_illegal_i(core_illegal), .core_stk_ovf_i(core_stk_ovf),
     .irq_o(irq),
     .mem_we_o(mem_we), .mem_wstrb_o(mem_wstrb), .mem_is_imem_o(mem_is_imem),
-    .mem_addr_o(mem_addr), .mem_wdata_o(mem_wdata), .mem_rdata_i(mem_rdata));
+    .mem_addr_o(mem_addr), .mem_wdata_o(mem_wdata), .mem_rdata_i(mem_rdata),
+    .blt_mem_req_o(blt_req), .blt_mem_we_o(blt_we), .blt_mem_addr_o(blt_addr),
+    .blt_mem_wdata_o(blt_wdata), .blt_mem_gnt_i(1'b1), .blt_mem_rdata_i(blt_rdata));
 
   oh1_core #(.LANES_P(LANES), .SYNC_MEM(SYNC_MEM)) core (
     .clk_i(clk), .rst_ni(rst_n),
@@ -272,6 +278,45 @@ module tb_axi_integration #(parameter int SYNC_MEM = 0);
       end
     end
     if (errors == 0) $display("[TB_AXI_INT] relaunch + divergent store + IRQ W1C verified");
+
+    // BitBLT: fill a 4x3 rectangle (pitch 8) at word 256, copy it to word 512,
+    // keyed copy over a pre-filled area, then an overlapping descending copy.
+    axi_write(32'h14, 32'h0000_0007);
+    axi_write(32'h28, 32'd256);                 // BLT_DST
+    axi_write(32'h2C, (32'd3 << 16) | 32'd4);   // 4 words x 3 rows
+    axi_write(32'h30, (32'd8 << 16) | 32'd8);   // pitches
+    axi_write(32'h34, 32'hCAFE_0001);           // colour
+    axi_write(32'h20, 32'h1);                   // start FILL
+    axi_write(32'h34, 32'h0);                   // locked while busy -> SLVERR (not checked here)
+    do axi_read(32'h04, rd); while (rd[4]);
+    axi_read(32'h14, rd);
+    if (rd[2] !== 1'b1) begin $display("[TB_AXI_INT] FAIL: no BitBLT done event"); errors++; end
+    for (int y = 0; y < 4; y++)
+      for (int x = 0; x < 8; x++)
+        if ((dmem[256 + 8*y + x] === 32'hCAFE_0001) !== (y < 3 && x < 4)) begin
+          $display("[TB_AXI_INT] FAIL: fill dmem[%0d]=%08x", 256 + 8*y + x, dmem[256 + 8*y + x]); errors++;
+        end
+    for (int i = 0; i < 12; i++) dmem[256 + (i/4)*8 + i%4] = 32'h100 + i;
+    dmem[256 + 9] = 32'h0;                      // keyed out below
+    for (int i = 0; i < 24; i++) dmem[512 + i] = 32'hEEEE_0000 + i;
+    axi_write(32'h34, 32'h0);                   // key = 0
+    axi_write(32'h24, 32'd256);                 // BLT_SRC
+    axi_write(32'h28, 32'd512);
+    axi_write(32'h20, 32'h7);                   // start COPY + key
+    do axi_read(32'h04, rd); while (rd[4]);
+    for (int i = 0; i < 12; i++)
+      if (dmem[512 + (i/4)*8 + i%4] !== ((i == 5) ? 32'hEEEE_0000 + 9 : dmem[256 + (i/4)*8 + i%4])) begin
+        $display("[TB_AXI_INT] FAIL: keyed copy word %0d = %08x", i, dmem[512 + (i/4)*8 + i%4]); errors++;
+      end
+    for (int i = 0; i < 16; i++) dmem[768 + i] = i;
+    axi_write(32'h24, 32'd768 + 32'd9);         // descending: last word of 10-word src
+    axi_write(32'h28, 32'd768 + 32'd12);        // dst overlaps at +3
+    axi_write(32'h2C, (32'd1 << 16) | 32'd10);
+    axi_write(32'h20, 32'hB);                   // start COPY, descending
+    do axi_read(32'h04, rd); while (rd[4]);
+    for (int i = 0; i < 10; i++)
+      if (dmem[771 + i] !== i) begin $display("[TB_AXI_INT] FAIL: memmove word %0d = %08x", i, dmem[771 + i]); errors++; end
+    if (errors == 0) $display("[TB_AXI_INT] BitBLT fill / keyed copy / overlapping copy verified");
 
     if (errors == 0) $display("[TB_AXI_INT] PASS: AXI + core integration verified");
     else             $fatal(1, "[TB_AXI_INT] FAIL: %0d errors", errors);

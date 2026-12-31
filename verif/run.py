@@ -28,10 +28,10 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 OUT = HERE / "out"
 
-RTL_FILES = ("oh1_pkg.sv", "oh1_decode.sv", "oh1_core.sv", "oh1_axi_lite.sv")
-HDL = [HERE / "hdl" / f for f in ("oh1_core_sva.sv", "oh1_axi_sva.sv", "oh1_tb_top.sv")]
+RTL_FILES = ("oh1_pkg.sv", "oh1_decode.sv", "oh1_core.sv", "oh1_blt.sv", "oh1_axi_lite.sv")
+HDL = [HERE / "hdl" / f for f in ("oh1_core_sva.sv", "oh1_axi_sva.sv", "oh1_blt_sva.sv", "oh1_tb_top.sv")]
 TESTS = ["Oh1SmokeTest", "Oh1CrvTest", "Oh1SimtStressTest", "Oh1FaultTest", "Oh1AxiTest",
-         "Oh1StackClosureTest", "Oh1CdvTest"]
+         "Oh1StackClosureTest", "Oh1BltTest", "Oh1CdvTest"]
 
 BUILD_ARGS = [
     "--assert", "--timing",

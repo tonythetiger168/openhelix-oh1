@@ -6,6 +6,9 @@
 // test-only start-injection pin) and observes the core trace ports, which are
 // re-exported here so cocotb never needs hierarchical (public) access.
 //
+// tb_blt_gnt_i is the grant of the BitBLT engine's dmem word port (an SoC arbiter in
+// a real integration); the tests drive it randomly to stall the engine.
+//
 // tb_start_inj_i is OR-ed onto the core start pin. The AXI wrapper never issues a
 // start while busy, so this is the only way to drive start_i into a running core
 // (the core must ignore it). Sequences only pulse it while a kernel is running.
@@ -41,6 +44,7 @@ module oh1_tb_top import oh1_pkg::*; #(parameter int SYNC_MEM = 0) (
   output logic        irq,
   // test-only
   input  logic        tb_start_inj_i,
+  input  logic        tb_blt_gnt_i,
   // observation: wrapper <-> core / memory side
   output logic        core_start,
   output logic [31:0] core_start_pc,
@@ -53,6 +57,12 @@ module oh1_tb_top import oh1_pkg::*; #(parameter int SYNC_MEM = 0) (
   output logic [31:0] mem_addr,
   output logic [31:0] mem_wdata,
   output logic [31:0] mem_rdata,
+  // observation: BitBLT dmem port
+  output logic        blt_mem_req,
+  output logic        blt_mem_we,
+  output logic [11:0] blt_mem_addr,
+  output logic [31:0] blt_mem_wdata,
+  output logic [31:0] blt_mem_rdata,
   // observation: core execution trace (lanes flattened, lane l = [32*l +: 32])
   output logic        exec_valid,
   output logic [31:0] exec_pc,
@@ -79,7 +89,7 @@ module oh1_tb_top import oh1_pkg::*; #(parameter int SYNC_MEM = 0) (
   assign core_start = core_start_axi | tb_start_inj_i;
 
   // ---- memories: read comb (SYNC_MEM=0) or registered (SYNC_MEM=1, read-before-write),
-  //      write at posedge (core first, AXI last) ----
+  //      write at posedge (core first, then AXI, BitBLT last) ----
   logic [31:0] pmem [MEM_W];
   logic [31:0] dmem [MEM_W];
   logic [31:0] mem_rdata_c;
@@ -89,11 +99,13 @@ module oh1_tb_top import oh1_pkg::*; #(parameter int SYNC_MEM = 0) (
     always_ff @(posedge clk) begin
       imem_rdata <= pmem[imem_addr[13:2]];
       mem_rdata  <= mem_rdata_c;
+      blt_mem_rdata <= dmem[blt_mem_addr];
       for (int l = 0; l < LANES; l++) dmem_rdata_a[l] <= dmem[dmem_raddr_a[l][13:2]];
     end
   end else begin : g_rd_comb
     assign imem_rdata = pmem[imem_addr[13:2]];
     assign mem_rdata  = mem_rdata_c;
+    assign blt_mem_rdata = dmem[blt_mem_addr];
     for (genvar g = 0; g < LANES; g++) begin : g_lane
       assign dmem_rdata_a[g] = dmem[dmem_raddr_a[g][13:2]];
     end
@@ -114,6 +126,7 @@ module oh1_tb_top import oh1_pkg::*; #(parameter int SYNC_MEM = 0) (
           if (mem_is_imem) pmem[mem_addr[11:0]][b*8 +: 8] <= mem_wdata[b*8 +: 8];
           else             dmem[mem_addr[11:0]][b*8 +: 8] <= mem_wdata[b*8 +: 8];
         end
+    if (blt_mem_req && blt_mem_we && tb_blt_gnt_i) dmem[blt_mem_addr] <= blt_mem_wdata;
   end
 
   oh1_axi_lite #(.LANES_P(LANES)) u_axi (
@@ -127,7 +140,10 @@ module oh1_tb_top import oh1_pkg::*; #(parameter int SYNC_MEM = 0) (
     .core_done_i(core_done), .core_illegal_i(core_illegal), .core_stk_ovf_i(core_stk_ovf),
     .irq_o(irq),
     .mem_we_o(mem_we), .mem_wstrb_o(mem_wstrb), .mem_is_imem_o(mem_is_imem),
-    .mem_addr_o(mem_addr), .mem_wdata_o(mem_wdata), .mem_rdata_i(mem_rdata));
+    .mem_addr_o(mem_addr), .mem_wdata_o(mem_wdata), .mem_rdata_i(mem_rdata),
+    .blt_mem_req_o(blt_mem_req), .blt_mem_we_o(blt_mem_we), .blt_mem_addr_o(blt_mem_addr),
+    .blt_mem_wdata_o(blt_mem_wdata), .blt_mem_gnt_i(tb_blt_gnt_i),
+    .blt_mem_rdata_i(blt_mem_rdata));
 
   oh1_core #(.LANES_P(LANES), .SYNC_MEM(SYNC_MEM)) u_core (
     .clk_i(clk), .rst_ni(rst_n),

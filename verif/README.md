@@ -86,6 +86,16 @@ divergent JALR → illegal), LW/SW with same-address conflicts, aliasing and mis
 illegal encodings of every class, exits from divergent paths and kernels that never exit.
 `PROG_BASE` is randomised over the full 32-bit range (including odd values).
 
+BitBLT (rev 3): `BltModel` in `tb/oh1_ref_model.py` is a cycle-accurate model of `rtl/oh1_blt.sv`
+stepped inside `AxiModel`; the scoreboard compares the `blt_mem_*` port every clock and mirrors its
+writes into dmem (harness order: core stores, AXI, BitBLT). `tb_blt_gnt_i` is the engine's port
+grant, driven randomly (ConfigDB `BLT_GNT_P`). `BltSeq` jobs that run without side traffic are
+also checked against `blt_reference()`, a plain nested-loop model of the operation, over all of
+dmem. `Oh1BltTest` covers fill / copy / keyed copy x both directions, overlapping and wrapping
+rectangles, zero sizes, full-width and full-height (4095) jobs, grant stalls, locked register
+writes, jobs alongside kernels and reset mid-job; `Oh1CdvTest` runs BitBLT batches when
+`oh1.blt.*` bins are open.
+
 Tests: `Oh1SmokeTest` (directed), `Oh1CrvTest`, `Oh1SimtStressTest`, `Oh1FaultTest`,
 `Oh1AxiTest`, `Oh1StackClosureTest` (directed-random closure for deep stack entries),
 `Oh1CdvTest` (coverage-driven closure loop, below). `Oh1CdvBaselineTest` is the same loop

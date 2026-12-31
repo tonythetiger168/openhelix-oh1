@@ -10,12 +10,12 @@ import os
 import random
 
 import cocotb
-from cocotb.triggers import RisingEdge, ReadOnly, Timer
+from cocotb.triggers import RisingEdge, FallingEdge, ReadOnly, Timer
 from pyuvm import (uvm_sequence_item, uvm_sequencer, uvm_driver, uvm_component, uvm_env,
                    uvm_analysis_port, ConfigDB)
 
 from oh1_isa import K, LANES, MASK32
-from oh1_ref_model import SocModel, AxiModel, decode_target, word_index, MEM_WORDS
+from oh1_ref_model import SocModel, AxiModel, BltModel, decode_target, word_index, MEM_WORDS
 
 AXI_IN = ("awaddr", "awvalid", "wdata", "wstrb", "wvalid", "bready",
           "araddr", "arvalid", "rready")
@@ -51,6 +51,8 @@ class BusDriver(uvm_driver):
         for s in AXI_IN:
             getattr(d, s).value = 0
         d.tb_start_inj_i.value = 0
+        d.tb_blt_gnt_i.value = 1
+        cocotb.start_soon(self.gnt_driver())
         while True:
             it = await self.seq_item_port.get_next_item()
             if it.op == "reset":
@@ -94,6 +96,20 @@ class BusDriver(uvm_driver):
                 await self.do_read(it)
                 await w
             self.seq_item_port.item_done()
+
+    async def gnt_driver(self):
+        """BitBLT dmem-port grant: granted with probability BLT_GNT_P (ConfigDB, default 1),
+        changed right after the rising edge, like the AXI inputs (the scoreboard samples it in
+        ReadOnly of the same step, i.e. the value the DUT sees at the next edge)."""
+        d = self.dut
+        rng = random.Random(cocotb.RANDOM_SEED ^ 0xB17)
+        while True:
+            await RisingEdge(d.clk)
+            try:
+                p = ConfigDB().get(None, "", "BLT_GNT_P")
+            except Exception:
+                p = 1.0
+            d.tb_blt_gnt_i.value = int(rng.random() < p)
 
     async def _hs(self, valid, ready, dly, setup):
         d = self.dut
@@ -216,6 +232,7 @@ class CycleScoreboard(uvm_component):
         # SYNC_MEM=1 build: registered memory reads (see hdl/oh1_tb_top.sv)
         self.sync = int(os.environ.get("OH1_SYNC_MEM", "0")) != 0
         self.prev_mem_rd = None      # SYNC_MEM: mem_rdata register = last cycle's read
+        self.prev_blt_rd = None      # SYNC_MEM: blt_mem_rdata register
         self.lw_wait = False         # SYNC_MEM: an LW stalled last cycle, it retires now
         self.n_lw_stall = 0
         ConfigDB().set(None, "*", "SCOREBOARD", self)
@@ -236,7 +253,8 @@ class CycleScoreboard(uvm_component):
     async def run_phase(self):
         d = self.dut
         sig = {}
-        names = (AXI_IN + ("rst_n", "tb_start_inj_i") + AxiModel.OUTS
+        names = (AXI_IN + ("rst_n", "tb_start_inj_i", "tb_blt_gnt_i", "blt_mem_rdata")
+                 + AxiModel.OUTS + BltModel.OUTS
                  + ("core_start", "core_done", "core_illegal", "core_stk_ovf", "mem_rdata",
                     "exec_valid", "exec_pc", "exec_mask", "wb_valid", "wb_rd", "wb_lane_mask",
                     "wb_data", "dmem_ren", "dmem_wen", "dmem_wmask", "dmem_waddr", "dmem_wdata"))
@@ -259,7 +277,9 @@ class CycleScoreboard(uvm_component):
         m, c, a = self.m, self.m.core, self.m.axi
         if not s["rst_n"]:
             if not self.was_reset:
-                self.ev_ap.write(Event("reset", running=c.active and not c.done))
+                self.ev_ap.write(Event("reset", running=c.active and not c.done,
+                                       blt=m.axi.blt.busy))
+            self.blt_job = None
             m.reset()
             self.was_reset = True
         else:
@@ -282,6 +302,20 @@ class CycleScoreboard(uvm_component):
         else:
             mem_rd = cur_rd
             self.cmp("mem_rdata", s["mem_rdata"], mem_rd)
+        # BitBLT port: outputs from the engine state, read data like mem_rdata
+        bo = a.blt.outputs(a.blt_cfg())
+        for n, v in bo.items():
+            self.cmp(n, s[n], v)
+        cur_brd = m.dmem[bo["blt_mem_addr"] & (MEM_WORDS - 1)]
+        if self.sync:
+            blt_rd, self.prev_blt_rd = self.prev_blt_rd, cur_brd
+            if blt_rd is not None:
+                self.cmp("blt_mem_rdata", s["blt_mem_rdata"], blt_rd)
+            else:
+                blt_rd = s["blt_mem_rdata"]
+        else:
+            blt_rd = cur_brd
+            self.cmp("blt_mem_rdata", s["blt_mem_rdata"], blt_rd)
         start = po["core_start_axi"] | s["tb_start_inj_i"]
         self.cmp("core_start", s["core_start"], start)
         if not s["rst_n"]:
@@ -364,12 +398,34 @@ class CycleScoreboard(uvm_component):
 
         # ---------------- AXI wrapper
         busy_before = a.busy
-        a.step({n: s[n] for n in AXI_IN}, *flags, mem_rd)
+        blt_busy_before = a.blt.busy
+        blt_lock_before = a.blt.busy
+        blt_cfg = a.blt_cfg()
+        blt_wr = a.step({n: s[n] for n in AXI_IN}, *flags, mem_rd, s["tb_blt_gnt_i"], blt_rd)
+        b = a.blt
+        if b.ev in ("start", "empty"):
+            self.ev_ap.write(Event("blt_start", cfg=blt_cfg, kernel=c.active and not c.done,
+                                   gnt_p=self.gnt_p()))
+            self.blt_job = dict(cfg=blt_cfg, stalls=0, skips=0, writes=0, cyc=0, conc=0)
+        job = getattr(self, "blt_job", None)
+        if job is not None and blt_busy_before:
+            job["cyc"] += 1
+            if bo["blt_mem_req"] and not s["tb_blt_gnt_i"]:
+                job["stalls"] += 1
+            if b.ev == "skip":
+                job["skips"] += 1
+            if blt_wr:
+                job["writes"] += 1
+            if po["mem_we"] or c.active and not c.done:
+                job["conc"] += 1
+        if b.done and job is not None:
+            self.ev_ap.write(Event("blt_done", **job))
+            self.blt_job = None
         if a.last_write:
             t, addr, resp, strb, data = a.last_write
             self.ev_ap.write(Event("axi_write", target=t, addr=addr, resp=resp, busy=busy_before,
                                    strb=strb, data=data, ctrl_start=a.core_start,
-                                   irq_en=a.irq_en))
+                                   irq_en=a.irq_en, blt_lock=blt_lock_before))
         if a.last_read:
             t, addr = a.last_read
             self.ev_ap.write(Event("axi_read", target=t, addr=addr, busy=busy_before))
@@ -385,10 +441,21 @@ class CycleScoreboard(uvm_component):
                 if (po["mem_wstrb"] >> b) & 1:
                     old = (old & ~(0xFF << 8 * b)) | (po["mem_wdata"] & (0xFF << 8 * b))
             mem[idx] = old & MASK32
+        if blt_wr:                          # BitBLT writes last (as in the harness)
+            m.dmem[blt_wr[0] & (MEM_WORDS - 1)] = blt_wr[1]
+
+    def gnt_p(self):
+        try:
+            return ConfigDB().get(None, "", "BLT_GNT_P")
+        except Exception:
+            return 1.0
 
     def watchdog(self):
         c = self.m.core
         self.ev_ap.write(Event("exit", how="watchdog", ill=c.ill, ovf=c.ovf))
+
+    def blt_busy(self):
+        return self.m.axi.blt.busy or self.m.axi.blt_start
 
     def kernel_running(self):
         c = self.m.core
@@ -397,7 +464,9 @@ class CycleScoreboard(uvm_component):
     def check_phase(self):
         self.logger.info(f"scoreboard: {self.cycles} cycles, {self.n_exec} instructions, "
                          f"{self.checks} compares, {self.errors} mismatches"
-                         + (f", {self.n_lw_stall} LW stalls (SYNC_MEM)" if self.sync else ""))
+                         + (f", {self.n_lw_stall} LW stalls (SYNC_MEM)" if self.sync else "")
+                         + (f", {self.n_blt_ref} BitBLT jobs checked against the reference"
+                            if getattr(self, "n_blt_ref", 0) else ""))
         assert self.errors == 0, f"{self.errors} scoreboard mismatches"
         assert self.n_exec > 0 or not ConfigDB().get(None, "", "EXPECT_EXEC"), "no instructions executed"
 

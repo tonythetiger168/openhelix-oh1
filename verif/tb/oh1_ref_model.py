@@ -15,6 +15,7 @@ from oh1_isa import (K, LANES, STK_DEPTH, MEM_WORDS, MASK32, CSR_TID, CSR_LANEID
                      decode, dot4_i8, s32)
 
 IDX = MEM_WORDS - 1
+BIDX = MEM_WORDS - 1         # BitBLT word index mask (IW = log2 MEM_WORDS)
 
 
 @dataclass
@@ -238,7 +239,10 @@ OKAY, SLVERR, DECERR = 0, 2, 3
 RD_IDLE, RD_MEM_WAIT, RD_MEM_SAMPLE = 0, 1, 2
 REG_CTRL, REG_STATUS, REG_PROG_BASE, REG_DATA_BASE = 0x00, 0x04, 0x08, 0x0C
 REG_PROG_LEN, REG_IRQ_STAT, REG_VERSION, REG_CAP = 0x10, 0x14, 0x18, 0x1C
-OH1_VERSION = 0x0002_0002
+REG_BLT_CTRL, REG_BLT_SRC, REG_BLT_DST = 0x20, 0x24, 0x28
+REG_BLT_SIZE, REG_BLT_PITCH, REG_BLT_COLOR = 0x2C, 0x30, 0x34
+BLT_REGS = (REG_BLT_CTRL, REG_BLT_SRC, REG_BLT_DST, REG_BLT_SIZE, REG_BLT_PITCH, REG_BLT_COLOR)
+OH1_VERSION = 0x0002_0003
 CAP_VALUE = (MEM_WORDS << 16) | (STK_DEPTH << 8) | LANES
 T_REG, T_IMEM, T_DMEM, T_NONE = "reg", "imem", "dmem", "none"
 
@@ -265,13 +269,95 @@ def apply_strb(old, new, strb):
     return out & MASK32
 
 
+# ---------------------------------------------------------------- BitBLT (rtl/oh1_blt.sv)
+B_IDLE, B_RD, B_RW1, B_RW2, B_WR = range(5)
+
+
+class BltModel:
+    """Cycle-accurate model of oh1_blt. Configuration comes from the AxiModel registers
+    (stable while busy). step() takes this cycle's grant and the read data the engine
+    sees on blt_mem_rdata (only used in B_RW2)."""
+    OUTS = ("blt_mem_req", "blt_mem_we", "blt_mem_addr", "blt_mem_wdata")
+
+    def __init__(self):
+        self.reset()
+
+    def reset(self):
+        self.st = B_IDLE
+        self.sp = self.dp = self.xc = self.yc = self.data = 0
+        self.done = False
+        self.ev = None              # event of this step: start / done / skip / write info
+
+    @property
+    def busy(self):
+        return self.st != B_IDLE
+
+    def outputs(self, cfg):
+        st = self.st
+        return dict(blt_mem_req=int(st in (B_RD, B_WR)), blt_mem_we=int(st == B_WR),
+                    blt_mem_addr=self.dp if st == B_WR else self.sp,
+                    blt_mem_wdata=self.data if cfg["copy"] else cfg["color"])
+
+    def step(self, cfg, start, gnt, rdata):
+        """Advance one clock; returns the write committed this cycle (index, data) or None."""
+        o = self.outputs(cfg)
+        wr = (o["blt_mem_addr"], o["blt_mem_wdata"]) if (o["blt_mem_req"] and o["blt_mem_we"]
+                                                         and gnt) else None
+        M = BIDX
+        last_x, last_y = self.xc == 0, self.yc == 0
+        skip = cfg["key"] and rdata == cfg["color"]
+        adv = (self.st == B_WR and gnt) or (self.st == B_RW2 and skip)
+        n = dict(st=self.st, sp=self.sp, dp=self.dp, xc=self.xc, yc=self.yc, data=self.data,
+                 done=False)
+        self.ev = None
+        if self.st == B_IDLE:
+            if start:
+                if cfg["w"] == 0 or cfg["h"] == 0:
+                    n["done"] = True
+                    self.ev = "empty"
+                else:
+                    n.update(sp=cfg["src"], dp=cfg["dst"], xc=(cfg["w"] - 1) & M,
+                             yc=(cfg["h"] - 1) & M, st=B_RD if cfg["copy"] else B_WR)
+                    self.ev = "start"
+        elif self.st == B_RD:
+            if gnt:
+                n["st"] = B_RW1
+        elif self.st == B_RW1:
+            n["st"] = B_RW2
+        elif self.st == B_RW2:
+            n["data"] = rdata
+            if not skip:
+                n["st"] = B_WR
+            else:
+                self.ev = "skip"
+        if adv:
+            if last_x and last_y:
+                n.update(done=True, st=B_IDLE)
+            else:
+                soff = ((cfg["sp"] - cfg["w"] + 1) & M) if last_x else 1
+                doff = ((cfg["dp"] - cfg["w"] + 1) & M) if last_x else 1
+                sgn = -1 if cfg["dir"] else 1
+                n.update(sp=(self.sp + sgn * soff) & M, dp=(self.dp + sgn * doff) & M,
+                         xc=((cfg["w"] - 1) & M) if last_x else self.xc - 1,
+                         yc=self.yc - 1 if last_x else self.yc,
+                         st=B_RD if cfg["copy"] else B_WR)
+        self.__dict__.update(n)
+        return wr
+
+
 class AxiModel:
     OUTS = ("awready", "wready", "bvalid", "bresp", "arready", "rvalid", "rresp", "rdata",
             "core_start_axi", "core_start_pc", "irq", "mem_we", "mem_wstrb", "mem_is_imem",
             "mem_addr", "mem_wdata")
 
     def __init__(self):
+        self.blt = BltModel()
         self.reset()
+
+    def blt_cfg(self):
+        return dict(copy=self.blt_copy, key=self.blt_key, dir=self.blt_dir, src=self.blt_src,
+                    dst=self.blt_dst, w=self.blt_w, h=self.blt_h, sp=self.blt_sp, dp=self.blt_dp,
+                    color=self.blt_color)
 
     def reset(self):
         self.aw_full = self.w_full = self.ar_full = False
@@ -287,6 +373,10 @@ class AxiModel:
         self.done_d1 = self.fault_d1 = False
         self.last_write = None   # (target, offset/index, resp) of the write executed this cycle
         self.last_read = None
+        self.blt_start = self.blt_copy = self.blt_key = self.blt_dir = False
+        self.blt_src = self.blt_dst = self.blt_w = self.blt_h = self.blt_sp = self.blt_dp = 0
+        self.blt_color = 0
+        self.blt.reset()
 
     # outputs of the current cycle (functions of state only)
     def outputs(self):
@@ -300,13 +390,18 @@ class AxiModel:
             mem_we=int(self.mem_we), mem_wstrb=self.mem_wstrb, mem_is_imem=int(self.mem_is_imem),
             mem_addr=self.mem_addr, mem_wdata=self.mem_wdata)
 
-    def step(self, i, done, ill, ovf, mem_rdata):
-        """Advance one clock. i: dict of sampled AXI inputs for this cycle."""
+    def step(self, i, done, ill, ovf, mem_rdata, blt_gnt=1, blt_rdata=0):
+        """Advance one clock. i: dict of sampled AXI inputs for this cycle.
+        Returns the BitBLT write committed this cycle (index, data) or None."""
         o = self.outputs()
+        blt = self.blt
+        blt_busy, blt_done = blt.busy, blt.done
+        blt_lock = blt_busy
         do_write = self.aw_full and self.w_full and not self.bvalid and self.rd_state == RD_IDLE
         do_read = (self.ar_full and not self.rvalid and self.rd_state == RD_IDLE and not do_write)
         n = dict(self.__dict__)            # next-state copy (non-blocking semantics)
         n["core_start"] = False
+        n["blt_start"] = False
         n["mem_we"] = False
         n["last_write"] = None
         n["last_read"] = None
@@ -347,7 +442,26 @@ class AxiModel:
                     n["prog_len"] = apply_strb(self.prog_len, d, s)
                 elif off == REG_IRQ_STAT:
                     if s & 1:
-                        n["irq_stat"] = self.irq_stat & ~d & 3
+                        n["irq_stat"] = self.irq_stat & ~d & 7
+                elif off in BLT_REGS:
+                    if blt_lock:
+                        resp = SLVERR
+                    elif off == REG_BLT_CTRL:
+                        if s & 1:
+                            n.update(blt_start=bool(d & 1), blt_copy=bool(d & 2),
+                                     blt_key=bool(d & 4), blt_dir=bool(d & 8))
+                    elif off == REG_BLT_SRC:
+                        n["blt_src"] = apply_strb(self.blt_src, d, s) & BIDX
+                    elif off == REG_BLT_DST:
+                        n["blt_dst"] = apply_strb(self.blt_dst, d, s) & BIDX
+                    elif off == REG_BLT_SIZE:
+                        v = apply_strb((self.blt_h << 16) | self.blt_w, d, s)
+                        n["blt_w"], n["blt_h"] = v & BIDX, (v >> 16) & BIDX
+                    elif off == REG_BLT_PITCH:
+                        v = apply_strb((self.blt_dp << 16) | self.blt_sp, d, s)
+                        n["blt_sp"], n["blt_dp"] = v & BIDX, (v >> 16) & BIDX
+                    else:
+                        n["blt_color"] = apply_strb(self.blt_color, d, s)
                 else:
                     resp = SLVERR
             else:
@@ -372,11 +486,17 @@ class AxiModel:
                     n["rvalid"] = True
                     off = a & 0xFF
                     val = {REG_CTRL: int(self.irq_en) << 1,
-                           REG_STATUS: (int(ovf) << 3) | (int(self.busy) << 2) | (int(ill) << 1)
-                                       | int(done and not self.busy),
+                           REG_STATUS: (int(blt_busy) << 4) | (int(ovf) << 3) | (int(self.busy) << 2)
+                                       | (int(ill) << 1) | int(done and not self.busy),
                            REG_PROG_BASE: self.prog_base, REG_DATA_BASE: self.data_base,
                            REG_PROG_LEN: self.prog_len, REG_IRQ_STAT: self.irq_stat,
-                           REG_VERSION: OH1_VERSION, REG_CAP: CAP_VALUE}.get(off)
+                           REG_VERSION: OH1_VERSION, REG_CAP: CAP_VALUE,
+                           REG_BLT_CTRL: (int(self.blt_dir) << 3) | (int(self.blt_key) << 2)
+                                         | (int(self.blt_copy) << 1),
+                           REG_BLT_SRC: self.blt_src, REG_BLT_DST: self.blt_dst,
+                           REG_BLT_SIZE: (self.blt_h << 16) | self.blt_w,
+                           REG_BLT_PITCH: (self.blt_dp << 16) | self.blt_sp,
+                           REG_BLT_COLOR: self.blt_color}.get(off)
                     if val is None:
                         n.update(rdata=0, rresp=SLVERR)
                     else:
@@ -396,8 +516,14 @@ class AxiModel:
             irq_stat |= 1
         if fault and not self.fault_d1:
             irq_stat |= 2
+        if blt_done:
+            irq_stat |= 4
         n["irq_stat"] = irq_stat
+        # the engine sees this cycle's register values (start pulse, stable config)
+        wr = blt.step(self.blt_cfg(), self.blt_start, blt_gnt, blt_rdata)
+        n.pop("blt")
         self.__dict__.update(n)
+        return wr
 
 
 class SocModel:

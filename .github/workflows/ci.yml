@@ -27,7 +27,7 @@ jobs:
       - name: Lint (verilator -Wall)
         run: |
           verilator --lint-only -sv -Wall rtl/oh1_pkg.sv rtl/oh1_decode.sv rtl/oh1_core.sv --top-module oh1_core
-          verilator --lint-only -sv -Wall rtl/oh1_axi_lite.sv --top-module oh1_axi_lite
+          verilator --lint-only -sv -Wall rtl/oh1_blt.sv rtl/oh1_axi_lite.sv --top-module oh1_axi_lite
 
       - name: Smoke test (12 checks)
         run: |
@@ -53,7 +53,7 @@ jobs:
       - name: AXI4-Lite protocol (AW/W ordering, backpressure, WSTRB, errors, IRQ W1C)
         run: |
           verilator --binary --timing -j 4 -Wno-fatal -Wno-TIMESCALEMOD \
-            rtl/oh1_axi_lite.sv tb/tb_axi_smoke.sv \
+            rtl/oh1_blt.sv rtl/oh1_axi_lite.sv tb/tb_axi_smoke.sv \
             --top-module tb_axi_smoke -Mdir obj_axi -o Vtb_axi
           ./obj_axi/Vtb_axi
 
@@ -74,7 +74,7 @@ jobs:
       - name: AXI4-Lite integration (load → start → STATUS → relaunch → divergent store → IRQ)
         run: |
           verilator --binary --timing -j 4 -Wno-fatal -Wno-TIMESCALEMOD \
-            rtl/oh1_pkg.sv rtl/oh1_decode.sv rtl/oh1_core.sv rtl/oh1_axi_lite.sv \
+            rtl/oh1_pkg.sv rtl/oh1_decode.sv rtl/oh1_core.sv rtl/oh1_blt.sv rtl/oh1_axi_lite.sv \
             tb/tb_axi_integration.sv \
             --top-module tb_axi_integration -Mdir obj_axiint -o Vtb_axi_int
           ./obj_axiint/Vtb_axi_int
@@ -88,7 +88,7 @@ jobs:
             ./obj_sync_$t/V
           done
           verilator --binary --timing -j 4 -Wno-fatal -Wno-TIMESCALEMOD -GSYNC_MEM=1 \
-            $C rtl/oh1_axi_lite.sv tb/tb_axi_integration.sv --top-module tb_axi_integration -Mdir obj_sync_int -o V
+            $C rtl/oh1_blt.sv rtl/oh1_axi_lite.sv tb/tb_axi_integration.sv --top-module tb_axi_integration -Mdir obj_sync_int -o V
           ./obj_sync_int/V
           verilator --binary --timing -j 4 -Wno-fatal -Wno-TIMESCALEMOD -GSYNC_MEM=1 \
             $C tb/tb_rand.sv --top-module tb_rand -Mdir obj_sync_rand -o V
@@ -99,7 +99,7 @@ jobs:
           mkdir -p sim
           sv2v rtl/oh1_pkg.sv rtl/oh1_decode.sv rtl/oh1_core.sv > sim/oh1_core.v
           yosys -p 'read_verilog sim/oh1_core.v; hierarchy -check -top oh1_core; proc; check -assert'
-          sv2v rtl/oh1_axi_lite.sv > sim/oh1_axi_lite.v
+          sv2v rtl/oh1_blt.sv rtl/oh1_axi_lite.sv > sim/oh1_axi_lite.v
           yosys -p 'read_verilog sim/oh1_axi_lite.v; hierarchy -check -top oh1_axi_lite; proc; check -assert'
 
   uvm-coverage:

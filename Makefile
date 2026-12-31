@@ -31,7 +31,7 @@ lint: lint-verilator lint-yosys
 
 lint-verilator:
 	verilator --lint-only -sv -Wall rtl/oh1_pkg.sv rtl/oh1_decode.sv rtl/oh1_core.sv --top-module oh1_core
-	verilator --lint-only -sv -Wall rtl/oh1_axi_lite.sv --top-module oh1_axi_lite
+	verilator --lint-only -sv -Wall rtl/oh1_blt.sv rtl/oh1_axi_lite.sv --top-module oh1_axi_lite
 
 lint-yosys:
 	yosys -p "read_verilog -sv rtl/oh1_pkg.sv rtl/oh1_decode.sv rtl/oh1_core.sv; hierarchy -top oh1_core; proc; check" -l sim/yosys.log
@@ -82,7 +82,7 @@ rand: $(RAND_BIN)
 axi: | sim/bin
 	rm -rf /dev/shm/obj_axi
 	verilator --binary --timing -j 4 -Wno-fatal -Wno-TIMESCALEMOD \
-	  rtl/oh1_axi_lite.sv tb/tb_axi_smoke.sv \
+	  rtl/oh1_blt.sv rtl/oh1_axi_lite.sv tb/tb_axi_smoke.sv \
 	  --top-module tb_axi_smoke -Mdir /dev/shm/obj_axi -o Vtb_axi
 	cp /dev/shm/obj_axi/Vtb_axi sim/bin/ && rm -rf /dev/shm/obj_axi
 	./sim/bin/Vtb_axi
@@ -91,7 +91,7 @@ axi: | sim/bin
 axi-int: | sim/bin
 	rm -rf /dev/shm/obj_axiint
 	verilator --binary --timing -j 4 -Wno-fatal -Wno-TIMESCALEMOD \
-	  rtl/oh1_pkg.sv rtl/oh1_decode.sv rtl/oh1_core.sv rtl/oh1_axi_lite.sv \
+	  rtl/oh1_pkg.sv rtl/oh1_decode.sv rtl/oh1_core.sv rtl/oh1_blt.sv rtl/oh1_axi_lite.sv \
 	  tb/tb_axi_integration.sv \
 	  --top-module tb_axi_integration -Mdir /dev/shm/obj_axiint -o Vtb_axi_int
 	cp /dev/shm/obj_axiint/Vtb_axi_int sim/bin/ && rm -rf /dev/shm/obj_axiint
