@@ -1,4 +1,7 @@
-# Mutation sanity check
+# Mutation sanity check: generation 1 (e7c9dbf, superseded)
+
+Kept for history. Produced by the old mutation_check.py, which counted any non-zero exit of
+the regression as killed; generation 2 (`verif/mutation_report.md`) classifies from the logs.
 
 | Mutant | File | Result | First detection |
 |---|---|---|---|

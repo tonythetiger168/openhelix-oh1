@@ -23,7 +23,7 @@ VCS_OPTS += -cm line+tgl+fsm+cond+assert
 SIMV_COV := -cm line+tgl+fsm+cond+assert -cm_name $(TEST)_$(SEED)
 endif
 
-.PHONY: sim cov lint lint-verilator lint-yosys tools-check clean smoke simd rand axi axi-int stk isa regress regress-sync uvm uvm-signoff
+.PHONY: sim cov lint lint-verilator lint-yosys tools-check clean smoke simd rand axi axi-int stk isa regress regress-sync uvm uvm-signoff mutation
 
 # ---- 開源工具鏈（使用者空間，見 tools/manifest.txt）----
 # 使用: source tools/env.sh 後 make lint
@@ -149,6 +149,10 @@ uvm:
 
 uvm-signoff:
 	python3 verif/run.py --seeds 1 2 3 4 5 6 7 8 --n 40 --gate
+
+mutation:
+	python3 verif/scripts/mutation_check.py --selftest
+	python3 verif/scripts/mutation_check.py --jobs 2
 
 sim:
 	@mkdir -p $(RUN_DIR)

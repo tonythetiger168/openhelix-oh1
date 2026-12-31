@@ -122,7 +122,10 @@ jobs:
       - name: pyslang elaboration + assertion inventory
         run: python verif/scripts/sv_check.py
 
-      - name: CRV regression (8 seeds x 6 tests x SYNC_MEM 0/1) + coverage gate
+      - name: mutation_check classifier self-test
+        run: python verif/scripts/mutation_check.py --selftest
+
+      - name: CRV regression (8 seeds x 8 tests x SYNC_MEM 0/1) + coverage gate
         run: python verif/run.py --seeds 1 2 3 4 5 6 7 8 --n 40 --gate
 
       - name: Upload coverage report
@@ -136,3 +139,4 @@ jobs:
             verif/out/merged_coverage.dat
             verif/out/sv_inventory.json
             verif/out/seed_*/results.xml
+            verif/out/seed_*/sim.log

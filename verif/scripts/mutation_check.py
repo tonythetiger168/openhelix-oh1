@@ -1,22 +1,49 @@
 #!/usr/bin/env python3
 """Mutation sanity check: does the environment catch real RTL bugs?
 
-Each mutant is a one-line change applied to a temporary copy of rtl/. The
-sign-off regression (8 seeds, stopping at the first failing seed) must FAIL for every mutant. Results are
-written to verif/out/mutation.md.
+Each mutant is a one-line change applied to a fresh copy of rtl/. The sign-off regression
+(8 seeds x 8 tests x SYNC_MEM 0/1, stopping at the first failing simulation) runs on it.
 
-  python verif/scripts/mutation_check.py [OUT_DIR [ID ...]]   (IDs such as C1 B4: only those)
+Classification (from the per-simulation results.xml and sim.log, never from the exit code alone):
+  KILLED    a simulation logged a functional detection: a scoreboard error ("[cyc N] ...", which
+            covers model compares, the snapshot oracle and the contract classifier) or a failed
+            SVA ("Assertion failed"). The first such line is the "first detection".
+  SURVIVED  every simulation ran and passed.
+  TIMEOUT   the run hit --timeout, or a test failed on a timeout with no functional detection.
+  INFRA     anything else: build/tool failure, simulator crash, missing results, a test error
+            without a detection, or a non-zero exit with no failing simulation.
+  NOT_RUN   not selected (partial runs only).
+
+An unmutated control run must pass first, or nothing is classified. Each invocation writes a new
+generation directory OUT/gen_<UTC>_<head>/ (report, per-mutant run.log, per-simulation
+results.xml + sim.log, sha256 manifest); older generations are never touched. Only a COMPLETE
+generation (every mutant id, control passed) also refreshes OUT/mutation.md.
+
+  python verif/scripts/mutation_check.py [--out DIR] [--ids C1 B4 ...] [--jobs N] [--timeout S]
+  python verif/scripts/mutation_check.py --selftest       (classifier / id checks, no simulation)
+
+Exit: 0 COMPLETE with every mutant KILLED; 1 any SURVIVED / TIMEOUT / INFRA or failed control;
+2 bad arguments (unknown, duplicate or empty ids); 3 PARTIAL (a subset; never a sign-off).
 """
+import argparse
+import datetime
+import hashlib
+import re
 import shutil
 import subprocess
 import sys
 import tempfile
+import xml.etree.ElementTree as ET
+from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 
 HERE = Path(__file__).resolve().parent.parent
 ROOT = HERE.parent
 
 SEEDS = [str(s) for s in range(1, 9)]     # the sign-off regression, stopping at the first failure
+N_KERNELS = "40"
+# simulation directories in run.py order (SYNC_MEM=0 seeds, then SYNC_MEM=1 seeds)
+SIM_DIRS = [f"seed_{s}" for s in SEEDS] + [f"seed_{s}_sync" for s in SEEDS]
 
 MUTANTS = [
     ("M1 SLTU compares signed", "oh1_core.sv",
@@ -106,38 +133,295 @@ MUTANTS = [
 ]
 
 
-def main():
-    rows = []
-    only = [a for a in sys.argv[2:]]              # optional: mutant ids (e.g. C1 B4) to run
-    for name, f, old, new in MUTANTS:
-        if only and name.split()[0] not in only:
-            continue
-        with tempfile.TemporaryDirectory() as td:
-            rtl = Path(td) / "rtl"
-            shutil.copytree(ROOT / "rtl", rtl)
+RE_SB = re.compile(r"\[cyc \d+\]")
+RE_SVA = re.compile(r"Assertion failed|'assert' failed")
+RE_TIMEOUT = re.compile(r"SimTimeoutError|[Tt]imeout|watchdog")
+
+
+def mutant_ids():
+    return [m[0].split()[0] for m in MUTANTS]
+
+
+def select(args):
+    """-> (ids to run in table order, complete?) ; raises ValueError on bad input."""
+    known = mutant_ids()
+    dup = sorted({k for k in known if known.count(k) > 1})
+    if dup:
+        raise ValueError(f"duplicate mutant ids in MUTANTS: {dup}")
+    if args is None:
+        return known, True
+    if not args:
+        raise ValueError("--ids given with no ids")
+    dup = sorted({a for a in args if args.count(a) > 1})
+    if dup:
+        raise ValueError(f"duplicate ids on the command line: {dup}")
+    bad = [a for a in args if a not in known]
+    if bad:
+        raise ValueError(f"unknown mutant ids: {bad} (known: {' '.join(known)})")
+    return [k for k in known if k in args], set(args) == set(known)
+
+
+def read_sim(d):
+    """One simulation directory -> (state, detail).
+    state: missing | pass | sb | sva | timeout | error"""
+    log = (d / "sim.log").read_text(errors="replace") if (d / "sim.log").is_file() else ""
+    xml = d / "results.xml"
+    if not xml.is_file():
+        for ln in log.splitlines():                  # an SVA $stop can end the simulator early
+            if RE_SVA.search(ln):
+                return "sva", ln.strip()
+        return "missing", "no results.xml"
+    try:
+        root = ET.parse(xml).getroot()
+    except ET.ParseError as e:
+        return "missing", f"unreadable results.xml: {e}"
+    cases = list(root.iter("testcase"))
+    if not cases:
+        return "missing", "results.xml lists no tests"
+    msgs = [(c.get("name"), f.get("message") or (f.text or "").strip())
+            for c in cases for f in list(c) if f.tag in ("failure", "error")]
+    if not msgs:
+        return "pass", f"{len(cases)} tests passed"
+    for ln in log.splitlines():
+        if RE_SVA.search(ln):
+            return "sva", ln.strip()
+        if "ERROR" in ln and RE_SB.search(ln):
+            return "sb", ln.strip()
+    name, msg = msgs[0]
+    if RE_TIMEOUT.search(msg):
+        return "timeout", f"{name}: {msg}"
+    return "error", f"{name}: {msg}"
+
+
+def classify(rc, timed_out, simroot):
+    """-> (result, failing simulation, detail)"""
+    states = []
+    for name in SIM_DIRS:
+        d = simroot / name
+        if d.is_dir():
+            states.append((name, *read_sim(d)))
+    for name, st, det in states:                     # first non-passing simulation in run order
+        if st in ("sb", "sva"):
+            return "KILLED", name, det
+        if st != "pass":
+            if timed_out or st == "timeout":
+                return "TIMEOUT", name, det
+            return "INFRA", name, det
+    if timed_out:
+        return "TIMEOUT", "", f"run exceeded the timeout after {len(states)} simulations"
+    if rc != 0:
+        return "INFRA", "", f"exit code {rc} with no failing simulation ({len(states)} ran)"
+    if len(states) != len(SIM_DIRS):
+        ran = {s[0] for s in states}
+        return "INFRA", "", f"exit 0 but simulations missing: {[n for n in SIM_DIRS if n not in ran]}"
+    return "SURVIVED", "", f"{len(states)}/{len(SIM_DIRS)} simulations passed"
+
+
+def sha(path):
+    return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def run_one(name, f, old, new, gdir, timeout):
+    """Run the regression on one mutant (name None = unmutated control)."""
+    tag = name.split()[0] if name else "CONTROL"
+    mdir = gdir / tag
+    if mdir.exists():
+        shutil.rmtree(mdir)
+    mdir.mkdir(parents=True)
+    with tempfile.TemporaryDirectory() as td:
+        rtl = Path(td) / "rtl"
+        shutil.copytree(ROOT / "rtl", rtl)
+        if name:
             src = (rtl / f).read_text()
-            assert src.count(old) == 1, f"{name}: pattern not unique in {f}"
+            if src.count(old) != 1:
+                (mdir / "run.log").write_text(f"pattern found {src.count(old)} times in {f}\n")
+                return tag, f, "INFRA", "", f"pattern not unique ({src.count(old)}x) in {f}", ""
             (rtl / f).write_text(src.replace(old, new))
-            out = Path(td) / "out"
-            r = subprocess.run([sys.executable, str(HERE / "run.py"), "--seeds", *SEEDS, "--n", "40",
-                                "--no-report", "--fail-fast", "--rtl-dir", str(rtl), "--out", str(out)],
-                               capture_output=True, text=True)
-            log = r.stdout + r.stderr
-            killed = r.returncode != 0
-            first = next((ln.strip() for ln in log.splitlines()
-                          if "ERROR" in ln and ("dut=" in ln or "Assertion" in ln)
-                          or "Assertion failed" in ln), "")
-            rows.append((name, f, "killed" if killed else "SURVIVED", first[:160]))
-            print(rows[-1][:3], flush=True)
-    md = ["# Mutation sanity check\n", "| Mutant | File | Result | First detection |",
-          "|---|---|---|---|"]
-    md += [f"| {n} | {f} | {res} | `{d}` |" for n, f, res, d in rows]
-    dst = Path(sys.argv[1]) if len(sys.argv) > 1 else HERE / "out"
-    dst.mkdir(parents=True, exist_ok=True)
-    (dst / "mutation.md").write_text("\n".join(md) + "\n")
-    survived = [r for r in rows if r[2] != "killed"]
-    print(f"{len(rows) - len(survived)}/{len(rows)} mutants killed")
-    sys.exit(1 if survived else 0)
+            (mdir / "mutant.txt").write_text(
+                f"{name}\nfile: rtl/{f}\n- {old}\n+ {new}\nmutated file sha256: {sha(rtl / f)}\n")
+        out = Path(td) / "out"
+        cmd = [sys.executable, str(HERE / "run.py"), "--seeds", *SEEDS, "--n", N_KERNELS,
+               "--no-report", "--fail-fast", "--rtl-dir", str(rtl), "--out", str(out)]
+        timed_out = False
+        try:
+            r = subprocess.run(cmd, capture_output=True, text=True, timeout=timeout)
+            rc, log = r.returncode, r.stdout + r.stderr
+        except subprocess.TimeoutExpired as e:
+            timed_out, rc = True, None
+            log = (e.stdout or b"").decode(errors="replace") + (e.stderr or b"").decode(errors="replace")
+        (mdir / "run.log").write_text(f"$ {' '.join(cmd[1:])}\nexit: {rc}\n\n{log}")
+        for b in ("build.log", "build_sync.log"):
+            if (out / b).is_file():
+                shutil.copy2(out / b, mdir / b)
+        for s in SIM_DIRS:
+            if (out / s).is_dir():
+                (mdir / s).mkdir()
+                for fn in ("results.xml", "sim.log"):
+                    if (out / s / fn).is_file():
+                        shutil.copy2(out / s / fn, mdir / s / fn)
+        res, where, det = classify(rc, timed_out, mdir)
+    files = sorted(p for p in mdir.rglob("*") if p.is_file())
+    h = hashlib.sha256()
+    for p in files:
+        h.update(str(p.relative_to(mdir)).encode() + b"\0" + p.read_bytes())
+    (mdir / "SHA256SUMS").write_text("".join(f"{sha(p)}  {p.relative_to(mdir)}\n" for p in files))
+    return tag, f, res, where, det, h.hexdigest()
+
+
+def tool_versions():
+    v = []
+    for cmd in (["verilator", "--version"],
+                [sys.executable, "-c", "import cocotb, pyuvm; print('cocotb', cocotb.__version__)"]):
+        try:
+            v.append(subprocess.run(cmd, capture_output=True, text=True).stdout.strip())
+        except OSError as e:
+            v.append(f"{cmd[0]}: {e}")
+    try:
+        from importlib.metadata import version
+        v.append(f"pyuvm {version('pyuvm')}")
+    except Exception as e:                         # noqa: BLE001
+        v.append(f"pyuvm: {e}")
+    return "; ".join(v)
+
+
+def git(*a):
+    return subprocess.run(["git", "-C", str(ROOT), *a], capture_output=True, text=True).stdout.strip()
+
+
+def selftest():
+    import os
+    fails = []
+
+    def check(what, got, exp):
+        if got != exp:
+            fails.append(f"{what}: got {got!r}, expected {exp!r}")
+
+    known = mutant_ids()
+    check("ids unique", len(set(known)), len(known))
+    check("full", select(None), (known, True))
+    check("subset", select([known[1], known[0]]), ([known[0], known[1]], False))
+    check("all named", select(list(reversed(known)))[1], True)
+    for bad in (["ZZ9"], [], [known[0], known[0]], [known[0], "zz"]):
+        try:
+            select(bad)
+            fails.append(f"select({bad}) accepted")
+        except ValueError:
+            pass
+
+    xml_pass = '<testsuites><testsuite tests="1"><testcase name="t"/></testsuite></testsuites>'
+
+    def xml_fail(msg):
+        return ('<testsuites><testsuite tests="1" failures="1"><testcase name="t">'
+                f'<failure message="{msg}"/></testcase></testsuite></testsuites>')
+
+    def case(sims, rc=1, timed_out=False):
+        with tempfile.TemporaryDirectory() as td:
+            root = Path(td)
+            for name, (xml, log) in sims.items():
+                (root / name).mkdir()
+                if xml is not None:
+                    (root / name / "results.xml").write_text(xml)
+                (root / name / "sim.log").write_text(log)
+            return classify(rc, timed_out, root)[0]
+
+    allpass = {n: (xml_pass, "ok") for n in SIM_DIRS}
+    check("clean run", case(allpass, rc=0), "SURVIVED")
+    check("rc!=0, nothing ran (build failure)", case({}, rc=1), "INFRA")
+    check("rc!=0, all passed", case(allpass, rc=1), "INFRA")
+    check("rc 0, one simulation missing", case({n: v for n, v in allpass.items()
+                                                 if n != SIM_DIRS[-1]}, rc=0), "INFRA")
+    check("process timeout", case({SIM_DIRS[0]: (xml_pass, "")}, rc=None, timed_out=True), "TIMEOUT")
+    check("scoreboard", case({SIM_DIRS[0]: (xml_fail("AssertionError: 3 scoreboard mismatches"),
+                                            "1.0ns ERROR uvm [cyc 12] pc: dut=0x4 model=0x8")}),
+          "KILLED")
+    check("sva, no xml", case({SIM_DIRS[0]: (None, "%Error: x.sv:3: Assertion failed in TOP.u")}),
+          "KILLED")
+    check("crash, no xml", case({SIM_DIRS[0]: (None, "Segmentation fault")}), "INFRA")
+    check("python error", case({SIM_DIRS[0]: (xml_fail("AttributeError: x"), "Traceback")}), "INFRA")
+    check("test timeout", case({SIM_DIRS[0]: (xml_fail("SimTimeoutError"), "")}), "TIMEOUT")
+    check("empty xml", case({SIM_DIRS[0]: ("<testsuites/>", "")}), "INFRA")
+    check("scoreboard after pass", case({SIM_DIRS[0]: (xml_pass, ""), SIM_DIRS[1]: (
+        xml_fail("scoreboard mismatches"), "ERROR [cyc 5] blt_mem_addr: dut=0x1 model=0x2")}), "KILLED")
+    del os
+    for f_ in fails:
+        print("SELFTEST FAIL:", f_)
+    print(f"selftest: {'PASS' if not fails else 'FAIL'} ({len(fails)} failures)")
+    return 1 if fails else 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
+    ap.add_argument("--out", default=str(HERE / "out"))
+    ap.add_argument("--ids", nargs="*", default=None, help="run only these mutant ids (PARTIAL)")
+    ap.add_argument("--jobs", type=int, default=1)
+    ap.add_argument("--timeout", type=int, default=3600, help="seconds per regression run")
+    ap.add_argument("--selftest", action="store_true")
+    a = ap.parse_args()
+    if a.selftest:
+        sys.exit(selftest())
+    try:
+        ids, complete = select(a.ids)
+    except ValueError as e:
+        print(f"error: {e}", file=sys.stderr)
+        sys.exit(2)
+
+    head = git("rev-parse", "HEAD")
+    dirty = git("status", "--porcelain", "--", "rtl", "verif")
+    stamp = datetime.datetime.now(datetime.timezone.utc).strftime("%Y%m%dT%H%M%SZ")
+    gdir = Path(a.out) / f"gen_{stamp}_{head[:7]}"
+    gdir.mkdir(parents=True)
+    print(f"generation {gdir.name}: {len(ids)} mutants, {'COMPLETE' if complete else 'PARTIAL'}",
+          flush=True)
+
+    ctl = run_one(None, None, None, None, gdir, a.timeout)
+    print("control:", ctl[2], ctl[4], flush=True)
+    rows = []
+    if ctl[2] == "SURVIVED":
+        todo = [m for m in MUTANTS if m[0].split()[0] in ids]
+        with ThreadPoolExecutor(max_workers=max(1, a.jobs)) as ex:
+            futs = [ex.submit(run_one, *m, gdir, a.timeout) for m in todo]
+            for fu in futs:
+                rows.append(fu.result())
+                print(rows[-1][:4], flush=True)
+    got = {r[0] for r in rows}
+    for m in MUTANTS:                              # every unselected / unrun mutant is listed
+        t = m[0].split()[0]
+        if t not in got:
+            rows.append((t, m[1], "NOT_RUN", "", "not selected" if t not in ids else
+                         "control failed", ""))
+    order = {t: i for i, t in enumerate(mutant_ids())}
+    rows.sort(key=lambda r: order[r[0]])
+    count = {k: sum(r[2] == k for r in rows) for k in
+             ("KILLED", "SURVIVED", "TIMEOUT", "INFRA", "NOT_RUN")}
+    ok_ctl = ctl[2] == "SURVIVED"
+    status = "COMPLETE" if complete and ok_ctl and count["NOT_RUN"] == 0 else "PARTIAL"
+    signoff = status == "COMPLETE" and count["KILLED"] == len(MUTANTS)
+
+    md = [f"# Mutation sanity check: generation {gdir.name}\n",
+          f"- Status: **{status}**{' / sign-off PASS' if signoff else ' / not a sign-off'}: "
+          + ", ".join(f"{k} {v}" for k, v in count.items()) + f" of {len(MUTANTS)} mutants",
+          f"- Head: `{head}`{' (rtl/ or verif/ dirty)' if dirty else ''}",
+          f"- Selected: {'all' if complete else ' '.join(ids)}",
+          f"- Regression per mutant: run.py --seeds {' '.join(SEEDS)} --n {N_KERNELS} --fail-fast, "
+          f"all 8 tests, SYNC_MEM 0 then 1 ({len(SIM_DIRS)} simulations max), timeout {a.timeout} s",
+          f"- Control (unmutated): **{ctl[2]}**, {ctl[4]}, digest `{ctl[5][:16]}`",
+          f"- Tools: {tool_versions()}",
+          "- KILLED needs a scoreboard error or failed SVA in the log; infrastructure failures,"
+          " timeouts and unselected mutants are listed separately and never count as killed.",
+          "- Per-mutant logs: `<id>/run.log`, `<id>/seed_*/{results.xml,sim.log}`, `<id>/SHA256SUMS`"
+          " (digest = sha256 over those files).\n",
+          "| Mutant | File | Result | Failing sim | First detection | Digest |",
+          "|---|---|---|---|---|---|"]
+    md += [f"| {t} | {f} | {res} | {w} | `{d[:150].replace('|', '/')}` | `{h[:16]}` |"
+           for t, f, res, w, d, h in rows]
+    text = "\n".join(md) + "\n"
+    (gdir / "mutation.md").write_text(text)
+    if status == "COMPLETE":
+        (Path(a.out) / "mutation.md").write_text(text)
+    print(f"{status}: " + ", ".join(f"{k} {v}" for k, v in count.items()) + f" -> {gdir / 'mutation.md'}")
+    if not ok_ctl or any(count[k] for k in ("SURVIVED", "TIMEOUT", "INFRA")):
+        sys.exit(1)
+    sys.exit(0 if signoff else 3)
 
 
 if __name__ == "__main__":

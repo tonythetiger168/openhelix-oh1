@@ -23,7 +23,8 @@ python verif/run.py --seeds 1 2 3 4 5 6 7 8 --n 40 --gate   # sign-off regressio
 python verif/run.py --tests Oh1SmokeTest --seeds 1 --sync-mem 1   # quick check, one build
 python verif/run.py --seeds 1 2 --close 4                     # add coverage-driven seeds until 100%
 python verif/scripts/cdv_compare.py --seeds 1 2 3 4 5 6 7 8   # closure curve: CDV vs plain CRV
-python verif/scripts/mutation_check.py                      # does the TB catch RTL bugs?
+python verif/scripts/mutation_check.py --jobs 2             # does the TB catch RTL bugs? (all 36)
+python verif/scripts/mutation_check.py --selftest           # classifier / id checks only
 ```
 
 `make uvm` / `make uvm-signoff` wrap the same commands. Results land in `verif/out/`:
@@ -212,12 +213,22 @@ At the time of the PR:
 
 ## Does it catch bugs? (mutation check)
 
-`scripts/mutation_check.py` applies 12 one-line RTL bugs (SLTU signedness, branch
-uniformity, stack-full off-by-one, store mask, vdot4 accumulator, IRQ W1C, imem write
-protection, STATUS.done masking, SRAI decode, JALR divergence, TMC argument masked by lane 0's
-active bit, SYNC_MEM fetch-ahead ignoring the LW stall) to a copy of `rtl/` and runs the
-sign-off regression on each. Result: **12/12 killed** (`verif/mutation_report.md`), by the
-cycle scoreboard or by assertions (`a_stk_bound`, `a_fetch_next`).
+`scripts/mutation_check.py` applies 36 one-line RTL bugs to a copy of `rtl/` (M1-M12 core and
+wrapper: SLTU signedness, branch uniformity, stack-full off-by-one, store mask, vdot4
+accumulator, IRQ W1C, imem write protection, STATUS.done masking, SRAI decode, JALR divergence,
+TMC argument, SYNC_MEM fetch-ahead; B1-B14 BitBLT engine and registers; C1-C10 alias / range
+contract) and runs the sign-off regression (8 seeds x 8 tests x SYNC_MEM 0/1, first failure
+stops) on each, after an unmutated control run that must pass.
+
+A mutant counts as KILLED only when a simulation log shows a functional detection: a
+scoreboard error (`[cyc N] ...`: model compare, snapshot oracle, contract classifier) or a
+failed SVA. Build or tool failures, simulator crashes, missing results, test errors without a
+detection and timeouts are reported as INFRA / TIMEOUT, never as killed. Mutant ids are
+checked (unknown, duplicate or empty `--ids` exit 2); a subset run is PARTIAL (exit 3), lists the
+rest as NOT_RUN, and never replaces a complete report. Every run writes a new
+`verif/out/gen_<UTC>_<head>/` with per-mutant `run.log`, per-simulation `results.xml` +
+`sim.log` and `SHA256SUMS`. The current complete report is `verif/mutation_report.md`; earlier
+generations are kept in `verif/reports/`.
 
 ## Exclusions
 
