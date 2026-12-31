@@ -19,8 +19,9 @@ import pyslang as ps
 
 HERE = Path(__file__).resolve().parent.parent
 ROOT = HERE.parent
-RTL = ["rtl/oh1_pkg.sv", "rtl/oh1_decode.sv", "rtl/oh1_core.sv", "rtl/oh1_axi_lite.sv"]
-VHDL = ["verif/hdl/oh1_core_sva.sv", "verif/hdl/oh1_axi_sva.sv", "verif/hdl/oh1_tb_top.sv"]
+RTL = ["rtl/oh1_pkg.sv", "rtl/oh1_decode.sv", "rtl/oh1_core.sv", "rtl/oh1_blt.sv", "rtl/oh1_axi_lite.sv"]
+VHDL = ["verif/hdl/oh1_core_sva.sv", "verif/hdl/oh1_axi_sva.sv", "verif/hdl/oh1_blt_sva.sv",
+        "verif/hdl/oh1_tb_top.sv"]
 LABEL = re.compile(r"^\s*(\w+)\s*:\s*(assert|cover)\s+property")
 
 

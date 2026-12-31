@@ -28,10 +28,10 @@ HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
 OUT = HERE / "out"
 
-RTL_FILES = ("oh1_pkg.sv", "oh1_decode.sv", "oh1_core.sv", "oh1_axi_lite.sv")
-HDL = [HERE / "hdl" / f for f in ("oh1_core_sva.sv", "oh1_axi_sva.sv", "oh1_tb_top.sv")]
+RTL_FILES = ("oh1_pkg.sv", "oh1_decode.sv", "oh1_core.sv", "oh1_blt.sv", "oh1_axi_lite.sv")
+HDL = [HERE / "hdl" / f for f in ("oh1_core_sva.sv", "oh1_axi_sva.sv", "oh1_blt_sva.sv", "oh1_tb_top.sv")]
 TESTS = ["Oh1SmokeTest", "Oh1CrvTest", "Oh1SimtStressTest", "Oh1FaultTest", "Oh1AxiTest",
-         "Oh1StackClosureTest", "Oh1CdvTest"]
+         "Oh1StackClosureTest", "Oh1BltTest", "Oh1CdvTest"]
 
 BUILD_ARGS = [
     "--assert", "--timing",
@@ -58,6 +58,7 @@ def main():
                     help="memory read timing builds to run (default: both)")
     a = ap.parse_args()
     out = Path(a.out)
+    out.mkdir(parents=True, exist_ok=True)
     rtl = [Path(a.rtl_dir) / f for f in RTL_FILES]
 
     sys.path.insert(0, str(HERE / "tb"))     # the runner passes sys.path on as PYTHONPATH
@@ -71,19 +72,20 @@ def main():
             build = out / ("build_sync" if sm else "build")
             if sm not in built:
                 runner.build(sources=rtl + HDL, hdl_toplevel="oh1_tb_top", build_args=BUILD_ARGS,
-                             parameters={"SYNC_MEM": sm}, build_dir=build, timescale=("1ns", "1ps"))
+                             parameters={"SYNC_MEM": sm}, build_dir=build, timescale=("1ns", "1ps"),
+                             log_file=out / (f"build{'_sync' if sm else ''}.log"))
                 built.add(sm)
             for s in seeds:
                 d = out / (f"seed_{s}_sync" if sm else f"seed_{s}")
                 d.mkdir(parents=True, exist_ok=True)
-                for f in ("coverage.dat", "fcov.yml"):
+                for f in ("coverage.dat", "fcov.yml", "results.xml", "sim.log"):
                     (d / f).unlink(missing_ok=True)
                 res = runner.test(test_module="test_oh1", hdl_toplevel="oh1_tb_top", testcase=tests,
                                   seed=s, build_dir=build, test_dir=d,
                                   extra_env={"OH1_N": str(a.n), "OH1_FCOV": str(d / "fcov.yml"),
                                              "OH1_SYNC_MEM": str(sm),
                                              "OH1_CURVE": str(d / "cdv_curve.json")},
-                                  results_xml="results.xml")
+                                  results_xml="results.xml", log_file=d / "sim.log")
                 _, nfail = get_results(res)
                 if nfail:
                     failed.append(d.name)

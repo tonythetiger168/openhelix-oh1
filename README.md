@@ -16,6 +16,7 @@ OH-1 brings **GPU warp semantics** (split / join / tmc) into a 2-stage-pipeline,
 - **Low power by construction** — per-lane operand isolation: dynamic power scales with active-lane count
 - **AXI4-Lite peripheral wrapper** — independent AW/W, WSTRB, SLVERR/DECERR, VERSION/CAP, W1C IRQ, relaunch without reset ([register map](doc/axi_lite_regmap.md))
 - **Per-lane store strobe** — `dmem_wmask_o`: masked-off lanes never write memory
+- **Classic BitBLT** — rectangle fill / copy / colour-keyed copy on dmem, ascending or descending; out-of-range and unsafe overlapping jobs are rejected in hardware (alias contract), its own dmem word port, about 3.7k um² in NanGate 45 ([register map](doc/axi_lite_regmap.md#bitblt-rev-3))
 - **BRAM-ready memories** — `SYNC_MEM=1` drives the next fetch PC so synchronous-read imem stays bubble-free; LW takes one extra cycle. Every core bench runs in both modes in CI
 
 ## Quick start

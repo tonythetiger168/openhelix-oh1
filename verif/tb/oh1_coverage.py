@@ -366,9 +366,11 @@ class SeqTracker:
 # ----------------------------------------------------------------------------- events
 E = "oh1.soc."
 REG_BINS = ["CTRL", "STATUS", "PROG_BASE", "DATA_BASE", "PROG_LEN", "IRQ_STAT", "VERSION", "CAP",
-            "unmapped"]
+            "BLT_CTRL", "BLT_SRC", "BLT_DST", "BLT_SIZE", "BLT_PITCH", "BLT_COLOR", "unmapped"]
 _REG = {0x00: "CTRL", 0x04: "STATUS", 0x08: "PROG_BASE", 0x0C: "DATA_BASE", 0x10: "PROG_LEN",
-        0x14: "IRQ_STAT", 0x18: "VERSION", 0x1C: "CAP"}
+        0x14: "IRQ_STAT", 0x18: "VERSION", 0x1C: "CAP", 0x20: "BLT_CTRL", 0x24: "BLT_SRC",
+        0x28: "BLT_DST", 0x2C: "BLT_SIZE", 0x30: "BLT_PITCH", 0x34: "BLT_COLOR"}
+BLT_REG_NAMES = [n for n in REG_BINS if n.startswith("BLT_")]
 
 
 def strb_class(s):
@@ -437,12 +439,13 @@ def cov_start_ignored(e):
 
 
 @CoverPoint(E + "reset", xf=lambda e: "running" if e.running else "idle", bins=["running", "idle"])
+@CoverPoint(E + "reset_blt", xf=lambda e: "blt_busy" if e.blt else "blt_idle", bins=["blt_busy", "blt_idle"])
 def cov_reset(e):
     pass
 
 
 @CoverPoint(E + "irq", xf=lambda e: ("rise" if e.level else "fall", e.stat),
-            bins=[("rise", 1), ("rise", 2), ("rise", 3), ("fall", 0)])
+            bins=[("rise", 1), ("rise", 2), ("rise", 3), ("rise", 4), ("fall", 0)])
 def cov_irq(e):
     pass
 
@@ -452,6 +455,113 @@ def cov_irq(e):
             bins=["clean", "ill", "ovf", "illovf"])
 @CoverCross(E + "exit.kind_x_fault", items=[E + "exit.kind", E + "exit.fault"])
 def cov_exit(e):
+    pass
+
+
+# ----------------------------------------------------------------------------- BitBLT
+B = "oh1.blt."
+BM = 4095
+
+
+def blt_mode(c):
+    if not c["copy"]:
+        return "fill_key" if c["key"] else "fill"
+    return "key" if c["key"] else "copy"
+
+
+def size_class(v):
+    if v == 0:
+        return "zero"
+    if v == 1:
+        return "one"
+    if v == BM:
+        return "max"
+    return "small" if v < 16 else "mid" if v < 256 else "large"
+
+
+SIZE_BINS = ["zero", "one", "small", "mid", "large", "max"]
+
+
+def pitch_class(p, w):
+    return "eq" if p == w else "gt" if p > w else "lt"
+
+
+def overlap_class(c):
+    d = (c["dst"] - c["src"]) & BM
+    if d == 0:
+        return "same"
+    if d <= 64:
+        return "dst_after"
+    if d >= BM + 1 - 64:
+        return "dst_before"
+    return "far"
+
+
+def wraps(c):
+    w, h = c["w"], c["h"]
+    if not w or not h:
+        return "nowrap"
+    out = False
+    for base, p in ((c["dst"], c["dp"]), (c["src"], c["sp"]) if c["copy"] else (c["dst"], c["dp"])):
+        span = (h - 1) * p + w - 1
+        out |= (base + span > BM) if not c["dir"] else (base - span < 0)
+    return "wrap" if out else "nowrap"
+
+
+@CoverPoint(B + "mode", xf=lambda e: blt_mode(e.cfg), bins=["fill", "copy", "key", "fill_key"])
+@CoverPoint(B + "dir", xf=lambda e: "desc" if e.cfg["dir"] else "asc", bins=["asc", "desc"])
+@CoverCross(B + "mode_x_dir", items=[B + "mode", B + "dir"])
+@CoverPoint(B + "w", xf=lambda e: size_class(e.cfg["w"]), bins=SIZE_BINS)
+@CoverPoint(B + "h", xf=lambda e: size_class(e.cfg["h"]), bins=SIZE_BINS)
+@CoverPoint(B + "spitch", xf=lambda e: pitch_class(e.cfg["sp"], e.cfg["w"]), bins=["eq", "gt", "lt"])
+@CoverPoint(B + "dpitch", xf=lambda e: pitch_class(e.cfg["dp"], e.cfg["w"]), bins=["eq", "gt", "lt"])
+@CoverPoint(B + "overlap", xf=lambda e: overlap_class(e.cfg), bins=["same", "dst_after", "dst_before", "far"])
+@CoverCross(B + "overlap_x_dir", items=[B + "overlap", B + "dir"])
+@CoverPoint(B + "wrap", xf=lambda e: wraps(e.cfg), bins=["wrap", "nowrap"])
+@CoverCross(B + "wrap_x_dir", items=[B + "wrap", B + "dir"])
+@CoverPoint(B + "with_kernel", xf=lambda e: bool(e.kernel), bins=[True, False])
+def cov_blt_start(e):
+    pass
+
+
+OUTCOMES = ["accept_disjoint", "accept_alias", "reject_wrap", "reject_alias"]
+
+
+@CoverPoint(B + "check.outcome", xf=lambda e: e.outcome, bins=OUTCOMES)
+@CoverPoint(B + "check.mode", xf=lambda e: blt_mode(e.cfg), bins=["fill", "copy", "key", "fill_key"])
+@CoverPoint(B + "check.dir", xf=lambda e: "desc" if e.cfg["dir"] else "asc", bins=["asc", "desc"])
+@CoverCross(B + "check.outcome_x_mode_x_dir", items=[B + "check.outcome", B + "check.mode", B + "check.dir"],
+            ign_bins=[(o, m, d) for o in ("accept_alias", "reject_alias") for m in ("fill", "fill_key")
+                      for d in ("asc", "desc")])
+@CoverPoint(B + "check.alias_rows", xf=lambda e: (e.outcome, "one_row" if e.cfg["h"] == 1 else
+                                                    "same_pitch" if e.cfg["sp"] == e.cfg["dp"] else "diff_pitch")
+            if e.outcome.endswith("alias") else None,
+            bins=[("accept_alias", "one_row"), ("accept_alias", "same_pitch"), ("reject_alias", "one_row"),
+                  ("reject_alias", "same_pitch"), ("reject_alias", "diff_pitch")])
+def cov_blt_check(e):
+    pass
+
+
+def skip_class(e):
+    if not e.cfg["key"] or not e.cfg["copy"]:
+        return None
+    if e.skips == 0:
+        return "none"
+    return "all" if e.skips == e.cfg["w"] * e.cfg["h"] else "some"
+
+
+@CoverPoint(B + "done.stalled", xf=lambda e: e.stalls > 0 if e.cyc else None, bins=[True, False])
+@CoverPoint(B + "done.keyed", xf=skip_class, bins=["none", "some", "all"])
+@CoverPoint(B + "done.concurrent", xf=lambda e: e.conc > 0 if e.cyc else None, bins=[True, False])
+@CoverPoint(B + "done.empty", xf=lambda e: e.cyc == 0, bins=[True, False])
+@CoverPoint(B + "done.err", xf=lambda e: bool(e.err), bins=[True, False])
+def cov_blt_done(e):
+    pass
+
+
+@CoverPoint(B + "reg_write", xf=lambda e: (_REG.get(e.addr & 0xFF), "locked" if e.blt_lock else "free"),
+            bins=[(n, l) for n in BLT_REG_NAMES for l in ("locked", "free")])
+def cov_blt_reg_write(e):
     pass
 
 
@@ -502,6 +612,8 @@ class Oh1Coverage(uvm_component):
             cov_axi_write(e)
             if e.target == "reg":
                 cov_axi_wreg(e)
+                if _REG.get(e.addr & 0xFF, "").startswith("BLT_"):
+                    cov_blt_reg_write(e)
                 if (e.addr & 0xFF) == 0 and e.strb & 1:
                     cov_ctrl(e)
         elif k == "axi_read":
@@ -514,5 +626,11 @@ class Oh1Coverage(uvm_component):
             cov_reset(e)
         elif k == "irq":
             cov_irq(e)
+        elif k == "blt_start":
+            cov_blt_start(e)
+        elif k == "blt_done":
+            cov_blt_done(e)
+        elif k == "blt_check":
+            cov_blt_check(e)
         elif k == "exit":
             cov_exit(e)

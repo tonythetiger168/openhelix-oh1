@@ -18,13 +18,17 @@ module oh1_axi_sva #(
   input logic [31:0] rdata_o,
   input logic        aw_full, w_full, ar_full,
   input logic        do_write, do_read,
+  input logic [31:0] aw_addr_q, w_data_q,
+  input logic [3:0]  w_strb_q,
   input logic [1:0]  rd_state,
   input logic        busy_q,
   input logic        core_start_o,
   input logic        core_done_i,
   input logic        done_d1,
   input logic        ctrl_irq_en,
-  input logic [1:0]  irq_stat_q,
+  input logic [2:0]  irq_stat_q,
+  input logic        blt_busy, blt_done, blt_lock, blt_start_q, blt_err, blt_err_q,
+  input logic        blt_mem_req_o, blt_mem_gnt_i,
   input logic        irq_o,
   input logic        mem_we_o,
   input logic        mem_is_imem_o,
@@ -62,7 +66,7 @@ module oh1_axi_sva #(
   c_start_busy:  cover property (core_start_o ##[1:$] !busy_q);
   a_busy_clear:  assert property (busy_q && !core_start_o && core_done_i && !done_d1 |=> !busy_q);
   c_busy_clear:  cover property (busy_q && !core_start_o && core_done_i && !done_d1);
-  a_irq_level:   assert property (irq_o == (ctrl_irq_en && irq_stat_q != 2'b00));
+  a_irq_level:   assert property (irq_o == (ctrl_irq_en && irq_stat_q != 3'b000));
   a_done_event:  assert property (core_done_i && !done_d1 |=> irq_stat_q[0]);
   c_done_event:  cover property (core_done_i && !done_d1);
   a_mem_range:   assert property (mem_we_o |-> mem_addr_o < MEM_WORDS);
@@ -113,8 +117,27 @@ module oh1_axi_sva #(
   s_rresp_slverr:    cover property (rvalid_o && rresp_o == 2'b10);
   s_rresp_decerr:    cover property (rvalid_o && rresp_o == 2'b11);
   s_irq_raise:       cover property (!irq_o ##1 irq_o);
-  s_irq_clear:       cover property (irq_o ##1 !irq_o && irq_stat_q == 2'b00);
-  s_irq_both_events: cover property (irq_stat_q == 2'b11);
+  s_irq_clear:       cover property (irq_o ##1 !irq_o && irq_stat_q == 3'b000);
+  s_irq_both_events: cover property (irq_stat_q[1:0] == 2'b11);
+  s_irq_all_events:  cover property (irq_stat_q == 3'b111);
+
+  // ---- BitBLT registers / events ----
+  a_blt_start_pulse: assert property (blt_start_q |=> !blt_start_q);
+  c_blt_start_pulse: cover property (blt_start_q);
+  a_blt_start_idle:  assert property (blt_start_q |-> !blt_busy);
+  a_blt_lock:        assert property (blt_lock == blt_busy);
+  a_blt_start_nowr:  assert property (blt_start_q |-> !do_write);   // why the lock ignores the start pulse
+  a_blt_done_event:  assert property (blt_done |=> irq_stat_q[2]);
+  c_blt_done_event:  cover property (blt_done);
+  s_blt_with_kernel: cover property (blt_busy && busy_q);
+  // a new job never inherits the previous job's error, even when its start is written in the
+  // cycle the previous job's err pulse is out
+  a_blt_start_clean: assert property (blt_start_q |-> !blt_err_q);
+  a_blt_err_sticky:  assert property (blt_err |=> blt_err_q || blt_start_q);
+  s_blt_err_restart: cover property (blt_err && do_write && aw_addr_q[7:0] == 8'h20 && w_strb_q[0] && w_data_q[0]);
+  s_blt_locked_wr:   cover property (do_write && blt_lock);
+  s_blt_stall:       cover property (blt_mem_req_o && !blt_mem_gnt_i);
+  s_blt_mem_and_axi: cover property (blt_mem_req_o && blt_mem_gnt_i && mem_we_o);
   s_partial_strobe:  cover property (wvalid_i && wready_o && wstrb_i != 4'hF && wstrb_i != 4'h0);
   s_zero_strobe:     cover property (wvalid_i && wready_o && wstrb_i == 4'h0);
 endmodule

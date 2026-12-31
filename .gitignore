@@ -24,3 +24,4 @@ tools/vprobe.out
 *.bundle
 verif/out/
 verif/.tools/
+syn/out/
